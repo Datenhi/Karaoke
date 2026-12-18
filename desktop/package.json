@@ -30,7 +30,7 @@
     "win": {
       "signAndEditExecutable": false,
       "target": [
-        { "target": "zip", "arch": ["x64"] },
+        { "target": "nsis", "arch": ["x64"] },
         { "target": "portable", "arch": ["x64"] }
       ]
     },
@@ -44,6 +44,7 @@
       "artifactName": "KaraokeStudio-Portable-${version}.${ext}",
       "unpackDirName": "KaraokeStudio"
     }
-  }
+  },
+  "compression": "maximum"
 }
 
