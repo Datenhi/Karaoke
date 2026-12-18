@@ -1,0 +1,40 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Track {
+  id          String   @id @default(cuid())
+  title       String
+  artist      String   @default("")
+  status      String   @default("processing") // processing | ready | failed
+  error       String?
+  mode        String? // ai | dsp
+  warning     String?
+  durationSec Float?
+  hasLyrics   Boolean  @default(false)
+  lyrics      Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  scores      Score[]
+
+  @@map("Track")
+}
+
+model Score {
+  id        String   @id @default(cuid())
+  trackId   String
+  player    String   @default("Гость")
+  score     Int
+  accuracy  Int
+  maxCombo  Int      @default(0)
+  createdAt DateTime @default(now())
+  track     Track    @relation(fields: [trackId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([trackId, score])
+  @@map("Score")
+}

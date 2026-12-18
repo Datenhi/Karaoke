@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <title>Караоке Студия</title>
+    <style>
+        html, body { margin: 0; height: 100%; }
+        body {
+            background: #171310;
+            color: #f5ede3;
+            font-family: "Segoe UI", system-ui, sans-serif;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            gap: 18px;
+            user-select: none; cursor: default;
+        }
+        .ring {
+            width: 46px; height: 46px; border-radius: 50%;
+            border: 4px solid #3a2f26; border-top-color: #f2b632;
+            animation: spin 0.9s linear infinite;
+        }
+        .logo { font-size: 26px; font-weight: 600; letter-spacing: .5px; }
+        .logo span { color: #f2b632; }
+        .sub {
+            font-size: 13px; color: #b8a894;
+            max-width: 320px; text-align: center; line-height: 1.55;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+<div class="ring"></div>
+<div class="logo">Караоке <span>Студия</span></div>
+<div class="sub">Ждать…<br>
+    Кто двинется тот гей.</div>
+</body>
+</html>

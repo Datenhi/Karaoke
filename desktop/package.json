@@ -1,0 +1,49 @@
+{
+  "name": "karaoke-studio-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "«Караоке Студия» — десктоп-сборка",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "node prepare.js && electron-builder --win",
+    "dist:dir": "node prepare.js && electron-builder --win --dir"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "ru.karaoke.studio",
+    "productName": "Karaoke Studio",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": ["main.js", "splash.html"],
+    "extraResources": [
+      {
+        "from": "../desktop-resources",
+        "to": "."
+      }
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        { "target": "zip", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "artifactName": "KaraokeStudio-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "KaraokeStudio-Portable-${version}.${ext}",
+      "unpackDirName": "KaraokeStudio"
+    }
+  }
+}
+
