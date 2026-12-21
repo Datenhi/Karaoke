@@ -86,7 +86,7 @@ export async function GET(_req: Request, ctx: Ctx) {
 function sanitizeLyrics(input: unknown): LyricsData | null {
     if (!input || typeof input !== "object") return null;
     const obj = input as { source?: unknown; lines?: unknown };
-    const source = obj.source === "lrc" || obj.source === "editor" || obj.source === "word-lrc" ? obj.source : "editor";
+    const source = obj.source === "lrc" || obj.source === "editor" || obj.source === "word-lrc" || obj.source === "online" ? obj.source : "editor";
     if (!Array.isArray(obj.lines) || obj.lines.length === 0 || obj.lines.length > 500) return null;
 
     const lines: KaraokeLine[] = [];

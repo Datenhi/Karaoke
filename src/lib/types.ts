@@ -17,8 +17,17 @@ export interface KaraokeLine {
 
 /** Текст песни целиком (после LRC или редактора синхронизации) */
 export interface LyricsData {
-    source: "lrc" | "editor" | "word-lrc";
+    source: "lrc" | "editor" | "word-lrc" | "online";
     lines: KaraokeLine[];
+}
+
+export interface LyricsHit {
+    id: number;
+    trackName: string;
+    artistName: string;
+    albumName: string | null;
+    duration: number | null;
+    syncedLyrics: string;
 }
 
 /** Опорная мелодия вокала (результат YIN-анализа на сервере) */

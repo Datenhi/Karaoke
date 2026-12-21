@@ -32,6 +32,7 @@ export default async function SingPage({ params }: { params: Promise<{ id: strin
                 artist={track.artist}
                 lines={lyrics.lines}
                 durationSec={track.durationSec ?? 0}
+                alignWords={lyrics.source !== "word-lrc"}
             />
         </main>
     );

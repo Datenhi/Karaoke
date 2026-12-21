@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { TrackDetail } from "@/lib/types";
+import type { LyricsHit, TrackDetail } from "@/lib/types";
 import { parseLrc } from "@/lib/lrc";
 import { fmtDate, fmtDuration, fmtScore, scoreRank } from "@/lib/format";
-import { MicIcon, MusicIcon, PlayIcon, SparkIcon, TrashIcon, UsersIcon } from "./icons";
+import { MicIcon, MusicIcon, PlayIcon, SearchIcon, SparkIcon, TrashIcon, UsersIcon } from "./icons";
 
 const STAGE_LABELS: Record<string, string> = {
     queue: "В очереди",
@@ -16,12 +16,20 @@ const STAGE_LABELS: Record<string, string> = {
     done: "Готово",
 };
 
+type LyricsSearch =
+    | { kind: "idle" }
+    | { kind: "searching" }
+    | { kind: "candidates"; results: LyricsHit[]; note: string | null }
+    | { kind: "empty" }
+    | { kind: "error"; message: string };
+
 export default function TrackDetailClient({ initial }: { initial: TrackDetail }) {
     const router = useRouter();
     const [track, setTrack] = useState<TrackDetail>(initial);
     const [lyricsText, setLyricsText] = useState("");
     const [lrcError, setLrcError] = useState<string | null>(null);
     const [savingLyrics, setSavingLyrics] = useState(false);
+    const [lyricsSearch, setLyricsSearch] = useState<LyricsSearch>({ kind: "idle" });
     const [part, setPart] = useState<"instrumental" | "vocals" | "source">("instrumental");
     const audioRef = useRef<HTMLAudioElement>(null);
     const [confirmDelete, setConfirmDelete] = useState(false);
@@ -76,7 +84,7 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
     }, [part]);
 
     const saveLyrics = useCallback(
-        async (lyrics: unknown, source: "lrc" | "editor" | "word-lrc") => {
+        async (lyrics: unknown) => {
             setSavingLyrics(true);
             setLrcError(null);
             try {
@@ -93,7 +101,6 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
             } finally {
                 setSavingLyrics(false);
             }
-            void source;
         },
         [track.id],
     );
@@ -112,7 +119,7 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
                 lines: lines.map((l) => ({ text: l.text, start: l.start, end: l.end, words: l.words })),
                 ...(title || artist ? { metaTitle: title, metaArtist: artist } : {}),
             };
-            await saveLyrics({ ...body, source: "lrc" }, "lrc");
+            await saveLyrics({ ...body, source: "lrc" });
             // если в lrc были теги ti/ar и поля пустые — обновим
             if ((title || artist) && (!track.artist || track.title === "Без названия")) {
                 const r = await fetch(`/api/tracks/${track.id}`, {
@@ -125,6 +132,79 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
         },
         [saveLyrics, track.id, track.title, track.artist],
     );
+
+    /** Применяет найденный LRC как текст трека (слова внутри строк раскидываются по слогам). */
+    const applyLrcText = useCallback(
+        async (lrc: string): Promise<boolean> => {
+            const { lines } = parseLrc(lrc);
+            if (lines.length === 0) return false;
+            await saveLyrics({
+                source: "online",
+                lines: lines.map((l) => ({ text: l.text, start: l.start, end: l.end, words: l.words })),
+            });
+            return true;
+        },
+        [saveLyrics],
+    );
+
+    /** Поиск текста в онлайн-базе; auto=true — тихо применить самый подходящий вариант. */
+    const runLyricsSearch = useCallback(
+        async (auto: boolean): Promise<void> => {
+            setLyricsSearch({ kind: "searching" });
+            setLrcError(null);
+            try {
+                const qs = new URLSearchParams({ title: track.title });
+                if (track.artist) qs.set("artist", track.artist);
+                if (track.durationSec) qs.set("duration", String(Math.round(track.durationSec)));
+                const r = await fetch(`/api/lyrics/search?${qs}`, { cache: "no-store" });
+                if (!r.ok) throw new Error();
+                const data = (await r.json()) as { results?: LyricsHit[]; warning?: string };
+                const results = data.results ?? [];
+                if (results.length === 0) {
+                    setLyricsSearch({ kind: "empty" });
+                    return;
+                }
+                if (auto) {
+                    const best = results[0];
+                    const diff =
+                        track.durationSec != null && best.duration != null
+                            ? Math.abs(best.duration - track.durationSec)
+                            : null;
+                    // уверены, если длительность совпала (±5 с) или вариант единственный
+                    if (results.length === 1 || (diff !== null && diff <= 5)) {
+                        if (await applyLrcText(best.syncedLyrics)) {
+                            setLyricsSearch({ kind: "idle" });
+                            return;
+                        }
+                    }
+                    setLyricsSearch({
+                        kind: "candidates",
+                        results,
+                        note: "Автоматический выбор неуверенный — проверьте длительность и выберите вариант",
+                    });
+                    return;
+                }
+                setLyricsSearch({ kind: "candidates", results, note: null });
+            } catch {
+                setLyricsSearch({ kind: "error", message: "Онлайн-поиск недоступен — проверьте подключение к интернету" });
+            }
+        },
+        [track.title, track.artist, track.durationSec, applyLrcText],
+    );
+
+    // Готовый трек без текста — сразу ищем синхронизацию в онлайн-базе
+    useEffect(() => {
+        if (track.status !== "ready" || track.hasLyrics) return;
+        if (!track.artist && track.title === "Без названия") return; // искать не по чему
+        const flag = `karaoke:lrcsearch:${track.id}`;
+        try {
+            if (sessionStorage.getItem(flag)) return; // в этой сессии уже искали
+            sessionStorage.setItem(flag, "1");
+        } catch {
+            /* sessionStorage недоступен — просто ищем */
+        }
+        void runLyricsSearch(true);
+    }, [track.status, track.hasLyrics, track.id, track.title, track.artist, runLyricsSearch]);
 
     const onPasteText = useCallback(() => {
         const text = lyricsText.trim();
@@ -347,7 +427,11 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
                         <div>
                             <p className="text-sm text-[var(--muted)] mb-3">
                                 {track.lyrics?.lines.length ?? 0} строк · источник:{" "}
-                                {track.lyrics?.source === "lrc" ? "LRC-файл" : "редактор синхронизации"}
+                                {track.lyrics?.source === "lrc"
+                                    ? "LRC-файл"
+                                    : track.lyrics?.source === "online"
+                                        ? "найден автоматически (LRCLIB)"
+                                        : "редактор синхронизации"}
                             </p>
                             <div className="max-h-44 overflow-y-auto rounded-xl bg-inset border border-white/10 p-4 text-sm leading-relaxed space-y-1">
                                 {track.lyrics?.lines.slice(0, 40).map((l, i) => (
@@ -362,8 +446,74 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
                         </div>
                     ) : (
                         <div className="space-y-4">
+                            {/* Онлайн-поиск текста — идёт сам при открытии трека */}
+                            {lyricsSearch.kind === "searching" && (
+                                <div className="rounded-xl bg-inset border border-white/10 px-4 py-3 text-sm text-[var(--muted)] flex items-center gap-2">
+                                    <SearchIcon width={16} height={16} className="text-accent shrink-0" />
+                                    Ищем синхронизированный текст в онлайн-базе LRCLIB…
+                                </div>
+                            )}
+                            {lyricsSearch.kind === "candidates" && (
+                                <div className="space-y-2">
+                                    <p className="text-sm text-[var(--muted)]">
+                                        {lyricsSearch.note ?? "Найденные варианты — нажмите, чтобы применить:"}
+                                    </p>
+                                    <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                                        {lyricsSearch.results.map((h) => {
+                                            const durDiff =
+                                                track.durationSec != null && h.duration != null
+                                                    ? Math.abs(h.duration - track.durationSec)
+                                                    : null;
+                                            return (
+                                                <button
+                                                    key={h.id}
+                                                    className="w-full text-left rounded-xl border border-white/10 bg-white/[0.02] hover:border-accent-line hover:bg-accent-soft transition-colors px-4 py-2.5"
+                                                    onClick={() => void applyLrcText(h.syncedLyrics)}
+                                                >
+                                                    <span className="text-sm font-semibold">{h.trackName}</span>
+                                                    <span className="text-sm text-[var(--muted)]"> — {h.artistName}</span>
+                                                    {h.duration != null && (
+                                                        <span
+                                                            className={`text-xs ml-2 tabular-nums ${
+                                                                durDiff !== null && durDiff > 5 ? "text-accent" : "text-[var(--muted)]"
+                                                            }`}
+                                                        >
+                                                            {fmtDuration(h.duration)}
+                                                            {durDiff !== null && durDiff > 5 ? " · длительность отличается" : ""}
+                                                        </span>
+                                                    )}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+                            {lyricsSearch.kind === "empty" && (
+                                <p className="text-sm text-accent bg-accent-soft border border-accent-line/50 rounded-xl px-4 py-3">
+                                    В онлайн-базе текст не нашёлся — загрузите .lrc или настройте вручную в редакторе.
+                                </p>
+                            )}
+                            {lyricsSearch.kind === "error" && (
+                                <p className="text-sm text-accent bg-accent-soft border border-accent-line/50 rounded-xl px-4 py-3">
+                                    {lyricsSearch.message}
+                                </p>
+                            )}
+                            <div>
+                                <button
+                                    className="btn-ghost px-4 py-2.5 text-sm"
+                                    onClick={() => void runLyricsSearch(false)}
+                                    disabled={lyricsSearch.kind === "searching" || savingLyrics}
+                                >
+                                    <SearchIcon width={16} height={16} className="inline mr-1.5 -mt-0.5" />
+                                    {lyricsSearch.kind === "searching" ? "Идёт поиск…" : "Искать текст онлайн"}
+                                </button>
+                            </div>
+                            <div className="relative">
+                                <div className="absolute inset-x-0 top-1/2 h-px bg-white/10" />
+                                <span className="relative bg-surface px-3 text-xs text-[var(--muted)]">или вручную</span>
+                            </div>
                             <p className="text-sm text-[var(--muted)]">
-                                Для караоке нужен текст с таймингами. Есть два пути:
+                                Для караоке нужен текст с таймингами. Запасные пути:
                             </p>
                             <label className="block">
                                 <span className="text-sm font-semibold">1. Загрузить готовый .lrc</span>

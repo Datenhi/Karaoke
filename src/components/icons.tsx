@@ -101,3 +101,10 @@ export const UsersIcon = (p: P) => (
         <path d="M17.5 14a6.5 6.5 0 0 1 4 6" />
     </svg>
 );
+
+export const SearchIcon = (p: P) => (
+    <svg {...base(p)}>
+        <circle cx="11" cy="11" r="7" />
+        <path d="m21 21-4.3-4.3" />
+    </svg>
+);

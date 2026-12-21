@@ -6,6 +6,7 @@ import type { KaraokeLine, PitchContour } from "@/lib/types";
 import { midiToNoteName } from "@/lib/types";
 import { contourIndex, evaluateWord, medianMidiInRange, type UserFrame } from "@/lib/karaoke";
 import { YinPitchDetector } from "@/lib/pitch";
+import { alignLinesToVocals } from "@/lib/vocalAlign";
 import { fmtScore, scoreRank } from "@/lib/format";
 import { MicIcon, PlayIcon, SparkIcon, TimerIcon } from "@/components/icons";
 import PitchRoll, { type PitchRollHandle } from "./PitchRoll";
@@ -29,16 +30,20 @@ export default function GameClient({
                                        artist,
                                        lines,
                                        durationSec,
+                                       alignWords,
                                    }: {
     trackId: string;
     title: string;
     artist: string;
     lines: KaraokeLine[];
     durationSec: number;
+    /** Выравнивать слова по реальному вокалу (не для файлов с пословными метками) */
+    alignWords?: boolean;
 }) {
     const [phase, setPhase] = useState<Phase>("prep");
     const [micState, setMicState] = useState<MicState>("idle");
     const [contour, setContour] = useState<PitchContour | null>(null);
+    const [pitchLoaded, setPitchLoaded] = useState(false);
     const [curLineIdx, setCurLineIdx] = useState(0);
     const [score, setScore] = useState(0);
     const [combo, setCombo] = useState(0);
@@ -87,8 +92,18 @@ export default function GameClient({
     const micStateRef = useRef<MicState>("idle");
     const loopRef = useRef<() => void>(() => {});
 
-    const firstStart = lines.length ? lines[0].start : 3;
-    const lastEnd = lines.length ? lines[lines.length - 1].end : durationSec;
+    const firstStartRaw = lines.length ? lines[0].start : 3;
+
+    // Тайминги слов — по реальному вокалу трека (контур из pitch.json),
+    // а не равномерно по построчным меткам LRC. Файлы с ручными пословными
+    // метками (word-lrc) не трогаем — там автор выставил тайминги сам.
+    const gameLines = useMemo(
+        () => (contour && alignWords !== false ? alignLinesToVocals(lines, contour) : lines),
+        [lines, contour, alignWords],
+    );
+
+    const firstStart = gameLines.length ? gameLines[0].start : firstStartRaw;
+    const lastEnd = gameLines.length ? gameLines[gameLines.length - 1].end : durationSec;
 
     // ---------- загрузка контура мелодии ----------
     useEffect(() => {
@@ -105,9 +120,16 @@ export default function GameClient({
                     contourRef.current = null;
                     setContour(null);
                 }
+            })
+            .finally(() => {
+                if (alive) setPitchLoaded(true);
             });
+        const timer = setTimeout(() => {
+            if (alive) setPitchLoaded(true); // страховка: не блокируем старт навсегда
+        }, 4000);
         return () => {
             alive = false;
+            clearTimeout(timer);
         };
     }, [trackId]);
 
@@ -162,7 +184,7 @@ export default function GameClient({
     // ---------- оценка слова ----------
     const gradeWord = useCallback(
         (li: number, wi: number) => {
-            const w = lines[li]?.words[wi];
+            const w = gameLines[li]?.words[wi];
             if (!w) return;
             const key = `${li}:${wi}`;
             const c = contourRef.current;
@@ -185,7 +207,7 @@ export default function GameClient({
                 el.classList.add(`done-${ev.kind}`);
             }
         },
-        [lines],
+        [gameLines],
     );
 
     // ---------- главный цикл ----------
@@ -193,7 +215,7 @@ export default function GameClient({
         const audio = audioRef.current;
         if (!audio || finishHandledRef.current) return;
         const t = audio.currentTime;
-        const first = lines[0];
+        const first = gameLines[0];
 
         // отсчёт 3-2-1 перед первой строкой
         const cd = countdownRef.current;
@@ -219,8 +241,8 @@ export default function GameClient({
 
         // активная строка
         let li = 0;
-        for (let i = 0; i < lines.length; i++) {
-            if (lines[i].start <= t + 0.25) li = i;
+        for (let i = 0; i < gameLines.length; i++) {
+            if (gameLines[i].start <= t + 0.25) li = i;
         }
         if (li !== curLineRef.current) {
             curLineRef.current = li;
@@ -228,7 +250,7 @@ export default function GameClient({
         }
 
         // заливка слов текущей строки
-        const cur = lines[li];
+        const cur = gameLines[li];
         if (cur) {
             for (let wi = 0; wi < cur.words.length; wi++) {
                 const w = cur.words[wi];
@@ -244,8 +266,8 @@ export default function GameClient({
 
         // оценка слов, чьё время вышло
         const ptr = gradePtrRef.current;
-        while (ptr.li < lines.length) {
-            const line = lines[ptr.li];
+        while (ptr.li < gameLines.length) {
+            const line = gameLines[ptr.li];
             if (ptr.wi < line.words.length) {
                 const w = line.words[ptr.wi];
                 if (t >= w.end + 0.1) {
@@ -321,13 +343,13 @@ export default function GameClient({
         }
 
         // конец песни
-        if ((lines.length > 0 && t > lastEnd + 0.35) || audio.ended) {
+        if ((gameLines.length > 0 && t > lastEnd + 0.35) || audio.ended) {
             finishRef.current();
             return;
         }
 
         rafRef.current = requestAnimationFrame(() => loopRef.current());
-    }, [lines, lastEnd, gradeWord, beep]);
+    }, [gameLines, lastEnd, gradeWord, beep]);
 
     // актуальная ссылка на цикл — исключает самоссылку до объявления
     useEffect(() => {
@@ -347,8 +369,8 @@ export default function GameClient({
 
         // неоценённые слова считаем пропущенными
         const ptr = gradePtrRef.current;
-        while (ptr.li < lines.length) {
-            if (ptr.wi < lines[ptr.li].words.length) {
+        while (ptr.li < gameLines.length) {
+            if (ptr.wi < gameLines[ptr.li].words.length) {
                 gradeWord(ptr.li, ptr.wi);
                 ptr.wi++;
             } else {
@@ -379,7 +401,7 @@ export default function GameClient({
         });
         setPlayerName(localStorage.getItem("karaoke:player") ?? "");
         setPhase("finished");
-    }, [lines, gradeWord, maxCombo]);
+    }, [gameLines, gradeWord, maxCombo]);
 
     useEffect(() => {
         finishRef.current = finish;
@@ -453,9 +475,9 @@ export default function GameClient({
     }, [micState]);
 
     const rank = results ? scoreRank(results.score) : null;
-    const curLine = lines[curLineIdx] ?? null;
-    const prevLine = curLineIdx > 0 ? lines[curLineIdx - 1] : null;
-    const nextLine = curLineIdx + 1 < lines.length ? lines[curLineIdx + 1] : null;
+    const curLine = gameLines[curLineIdx] ?? null;
+    const prevLine = curLineIdx > 0 ? gameLines[curLineIdx - 1] : null;
+    const nextLine = curLineIdx + 1 < gameLines.length ? gameLines[curLineIdx + 1] : null;
 
     return (
         <div className="select-none">
@@ -520,9 +542,13 @@ export default function GameClient({
                         />
                     </div>
 
-                    <button className="btn-primary w-full mt-6 py-4 text-lg inline-flex items-center justify-center gap-2" onClick={start}>
+                    <button
+                        className="btn-primary w-full mt-6 py-4 text-lg inline-flex items-center justify-center gap-2"
+                        onClick={start}
+                        disabled={!pitchLoaded}
+                    >
                         <PlayIcon width={20} height={20} />
-                        Начать выступление
+                        {pitchLoaded ? "Начать выступление" : "Сверяем текст с вокалом…"}
                     </button>
                 </div>
             )}

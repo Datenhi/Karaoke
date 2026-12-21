@@ -3,7 +3,7 @@ import type { KaraokeWord } from "./types";
 
 const VOWELS = /[аеёиоуыэюяaeiouyàéèüöä]/gi;
 
-function syllables(word: string): number {
+export function syllables(word: string): number {
     const m = word.match(VOWELS);
     return Math.max(1, m ? m.length : 1);
 }
