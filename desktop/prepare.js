@@ -33,6 +33,15 @@ console.log("[prepare] 1/5  Копирую Next-сервер (.next/standalone) 
 rm(path.join(RES, "server"));
 cp(STANDALONE, path.join(RES, "server"));
 
+if (fs.existsSync(path.join(RES, "server", "desktop-resources"))) {
+    rm(path.join(RES, "server"));
+    fail(
+        "В .next/standalone попала копия desktop-resources (рекурсивное вложение).\n" +
+        "        Причина — динамические fs-вызовы без /*turbopackIgnore: true*/.\n" +
+        "        Выполните: rmdir /s /q .next && npm run build, затем снова node desktop/prepare.js"
+    );
+}
+
 
 cp(SRC_STATIC, path.join(RES, "server", ".next", "static"));
 const PUBLIC = path.join(ROOT, "public");

@@ -43,7 +43,9 @@ export async function GET(req: Request, ctx: Ctx) {
         return NextResponse.json({ error: "Аудио ещё не готово или трек не найден" }, { status: 404 });
     }
 
-    const stat = statSync(file);
+    // turbopackIgnore: путь зависит от БД (KARAOKE_STORAGE_ROOT) — без этого
+    // трассировщик утащит весь корень проекта в standalone-сборку
+    const stat = statSync(/*turbopackIgnore: true*/ file);
     const size = stat.size;
 
     const range = req.headers.get("range");
@@ -59,7 +61,7 @@ export async function GET(req: Request, ctx: Ctx) {
                 });
             }
             end = Math.min(end, size - 1);
-            const stream = createReadStream(file, { start, end });
+            const stream = createReadStream(/*turbopackIgnore: true*/ file, { start, end });
             return new NextResponse(Readable.toWeb(stream) as unknown as ReadableStream, {
                 status: 206,
                 headers: {
@@ -73,7 +75,7 @@ export async function GET(req: Request, ctx: Ctx) {
         }
     }
 
-    const stream = createReadStream(file);
+    const stream = createReadStream(/*turbopackIgnore: true*/ file);
     return new NextResponse(Readable.toWeb(stream) as unknown as ReadableStream, {
         status: 200,
         headers: {

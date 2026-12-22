@@ -1,14 +1,12 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { trackDir, FILES, fileExists } from "./storage";
+import { trackDir, FILES, fileExists, pipelineScriptPath } from "./storage";
 
 /** Интерпретатор Python с numpy/scipy/soundfile + onnxruntime (MDX-Net).
  *  Задаётся через KARAOKE_PYTHON; по умолчанию — системный python3.
  *  Если нейросетевые зависимости недоступны, пайплайн сам уйдёт в DSP-фолбэк. */
 const PYTHON = process.env.KARAOKE_PYTHON || "python3";
-
-const PIPELINE_SCRIPT = path.join(process.cwd(), "python", "pipeline.py");
 
 /** Если пайплайн умер, не оставив result.json, — пишем его сами:
  *  иначе трек навсегда зависнет в статусе «обрабатывается». */
@@ -41,7 +39,7 @@ export function startPipeline(trackId: string): void {
             detached: true,
             stdio: "ignore",
         })
-        : spawn(PYTHON, [PIPELINE_SCRIPT, trackId], {
+        : spawn(/*turbopackIgnore: true*/ PYTHON, [pipelineScriptPath(), trackId], {
             cwd: trackDir(trackId),
             detached: true,
             stdio: "ignore",

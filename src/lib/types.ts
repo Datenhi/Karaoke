@@ -37,6 +37,37 @@ export interface PitchContour {
     hop: number;
 }
 
+/** Строка пословного выравнивания текста по вокалу (alignment.json) */
+export interface AlignedLine {
+    index: number;
+    text: string;
+    start: number;
+    end: number;
+    words: KaraokeWord[];
+}
+
+/** Итог пословного выравнивания (pipeline.py align) */
+export interface WordAlignment {
+    ok: boolean;
+    engine?: string;
+    model?: string;
+    language?: string | null;
+    coverage?: number;
+    matched?: number;
+    total?: number;
+    reason?: string;
+    error?: string;
+    lines?: AlignedLine[];
+}
+
+/** Ответ GET /api/tracks/:id/align */
+export interface AlignState {
+    state: "none" | "running" | "ready" | "failed";
+    message?: string;
+    progress?: number;
+    alignment?: WordAlignment | null;
+}
+
 /** Прогресс серверного пайплайна обработки трека */
 export interface PipelineStatus {
     stage: "queue" | "separation" | "pitch" | "encode" | "done";

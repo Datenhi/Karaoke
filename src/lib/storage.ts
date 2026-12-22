@@ -18,6 +18,9 @@ export const FILES = {
     peaks: "peaks.json",
     status: "status.json",
     result: "result.json",
+    lyricsInput: "lyrics.json",
+    alignment: "alignment.json",
+    alignStatus: "align_status.json",
 } as const;
 
 export async function ensureDirs(): Promise<void> {
@@ -63,4 +66,21 @@ export async function readResult(id: string): Promise<PipelineResult> {
 
 export async function removeTrackDir(id: string): Promise<void> {
     await fs.rm(trackDir(id), { recursive: true, force: true });
+}
+
+export async function readTrackJson<T>(id: string, file: string): Promise<T | null> {
+    return readJson<T>(path.join(trackDir(id), file));
+}
+
+/** Путь к python/pipeline.py. Standalone-сервер (node .next/standalone/server.js)
+ *  делает process.chdir(.next/standalone), поэтому в этом случае python/
+ *  лежит двумя уровнями выше. Переопределяется переменной KARAOKE_PIPELINE_SCRIPT. */
+export function pipelineScriptPath(): string {
+    const custom = process.env.KARAOKE_PIPELINE_SCRIPT;
+    if (custom) return path.resolve(custom);
+    const cwd = process.cwd();
+    if (path.basename(cwd) === "standalone") {
+        return path.join(cwd, "..", "..", "python", "pipeline.py");
+    }
+    return path.join(cwd, "python", "pipeline.py");
 }

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import type { KaraokeLine, PitchContour } from "@/lib/types";
+import type { AlignState, AlignedLine, KaraokeLine, PitchContour } from "@/lib/types";
 import { midiToNoteName } from "@/lib/types";
 import { contourIndex, evaluateWord, medianMidiInRange, type UserFrame } from "@/lib/karaoke";
 import { YinPitchDetector } from "@/lib/pitch";
@@ -44,6 +44,9 @@ export default function GameClient({
     const [micState, setMicState] = useState<MicState>("idle");
     const [contour, setContour] = useState<PitchContour | null>(null);
     const [pitchLoaded, setPitchLoaded] = useState(false);
+    const [align, setAlign] = useState<AlignState>({ state: "none" });
+    const [alignSkipped, setAlignSkipped] = useState(false);
+    const [alignWaitOver, setAlignWaitOver] = useState(false);
     const [curLineIdx, setCurLineIdx] = useState(0);
     const [score, setScore] = useState(0);
     const [combo, setCombo] = useState(0);
@@ -94,13 +97,77 @@ export default function GameClient({
 
     const firstStartRaw = lines.length ? lines[0].start : 3;
 
-    // Тайминги слов — по реальному вокалу трека (контур из pitch.json),
-    // а не равномерно по построчным меткам LRC. Файлы с ручными пословными
-    // метками (word-lrc) не трогаем — там автор выставил тайминги сам.
-    const gameLines = useMemo(
-        () => (contour && alignWords !== false ? alignLinesToVocals(lines, contour) : lines),
-        [lines, contour, alignWords],
-    );
+    // ---------- загрузка пословного выравнивания по вокалу ----------
+    // Сервер распознаёт вокал (whisper) и привязывает каждое слово текста
+    // к реальному моменту пения — это точнее любой эвристики раскладки.
+    useEffect(() => {
+        let alive = true;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const stop = () => {
+            if (timer) clearTimeout(timer);
+            timer = null;
+        };
+        const tick = async () => {
+            try {
+                const r = await fetch(`/api/tracks/${trackId}/align`, { cache: "no-store" });
+                if (!r.ok) {
+                    stop();
+                    return;
+                }
+                const d = (await r.json()) as AlignState;
+                if (!alive) return;
+                setAlign(d);
+                if (d.state === "running") {
+                    timer = setTimeout(tick, 2000);
+                } else {
+                    stop();
+                }
+            } catch {
+                stop();
+            }
+        };
+        void tick();
+        return () => {
+            alive = false;
+            stop();
+        };
+    }, [trackId]);
+
+    // не ждём выравнивание бесконечно — через 25 с даём начать без него
+    useEffect(() => {
+        if (align.state !== "running" || alignSkipped) return;
+        const t = setTimeout(() => setAlignWaitOver(true), 25_000);
+        return () => clearTimeout(t);
+    }, [align.state, alignSkipped]);
+
+    /** Выровненные строки валидны, только если текст не менялся */
+    const alignedLines = useMemo<KaraokeLine[] | null>(() => {
+        if (alignWords === false) return null;
+        if (align.state !== "ready" || !align.alignment?.ok || !align.alignment.lines) return null;
+        const a = align.alignment.lines as AlignedLine[];
+        if (a.length !== lines.length) return null; // текст обновили — выравнивание устарело
+        const out: KaraokeLine[] = [];
+        for (let i = 0; i < lines.length; i++) {
+            const toks = lines[i].text.split(/\s+/).filter(Boolean);
+            if ((a[i]?.words?.length ?? 0) !== toks.length) return null;
+            out.push({
+                text: lines[i].text,
+                start: a[i].start,
+                end: a[i].end,
+                words: a[i].words.map((w) => ({ text: w.text, start: w.start, end: w.end })),
+            });
+        }
+        return out;
+    }, [align, lines, alignWords]);
+
+    // Тайминги слов: 1) пословное выравнивание по вокалу (whisper);
+    // 2) эвристика по контуру мелодии (pitch.json); 3) равномерная раскладка.
+    // Файлы с ручными пословными метками (word-lrc) не трогаем.
+    const gameLines = useMemo(() => {
+        if (alignedLines) return alignedLines;
+        if (contour && alignWords !== false) return alignLinesToVocals(lines, contour);
+        return lines;
+    }, [alignedLines, lines, contour, alignWords]);
 
     const firstStart = gameLines.length ? gameLines[0].start : firstStartRaw;
     const lastEnd = gameLines.length ? gameLines[gameLines.length - 1].end : durationSec;
@@ -542,14 +609,44 @@ export default function GameClient({
                         />
                     </div>
 
+                    {align.state === "running" && !alignSkipped && (
+                        <p className="text-xs text-accent mt-4">
+                            {align.message ?? "Выравниваем слова по реальному вокалу…"}
+                            {align.progress ? ` ${Math.round(align.progress * 100)}%` : ""}
+                        </p>
+                    )}
+                    {alignedLines && (
+                        <p className="text-xs text-good mt-4">
+                            Слова привязаны к вокалу: {align.alignment?.matched} из {align.alignment?.total}{" "}
+                            ({Math.round((align.alignment?.coverage ?? 0) * 100)}%)
+                        </p>
+                    )}
+                    {align.state === "failed" && alignWords !== false && (
+                        <p className="text-xs text-[var(--muted)] mt-4">
+                            {align.message ?? "Пословное выравнивание недоступно"} — используем разметку по контуру мелодии
+                        </p>
+                    )}
+
                     <button
                         className="btn-primary w-full mt-6 py-4 text-lg inline-flex items-center justify-center gap-2"
                         onClick={start}
-                        disabled={!pitchLoaded}
+                        disabled={!pitchLoaded || (align.state === "running" && !alignSkipped && !alignWaitOver)}
                     >
                         <PlayIcon width={20} height={20} />
-                        {pitchLoaded ? "Начать выступление" : "Сверяем текст с вокалом…"}
+                        {!pitchLoaded
+                            ? "Сверяем текст с вокалом…"
+                            : align.state === "running" && !alignSkipped
+                                ? "Выравниваем слова по вокалу…"
+                                : "Начать выступление"}
                     </button>
+                    {align.state === "running" && !alignSkipped && alignWaitOver && (
+                        <button
+                            className="btn-ghost w-full mt-2 py-2 text-sm"
+                            onClick={() => setAlignSkipped(true)}
+                        >
+                            Начать без выравнивания
+                        </button>
+                    )}
                 </div>
             )}
 

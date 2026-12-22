@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { prisma } from "@/lib/prisma";
-import { readStatus, readResult, removeTrackDir } from "@/lib/storage";
+import { readStatus, readResult, removeTrackDir, trackDir, FILES, fileExists } from "@/lib/storage";
+import { startWordAlignment } from "@/lib/alignSpawn";
 import type { KaraokeLine, KaraokeWord, LyricsData, TrackDetail, TrackStatus } from "@/lib/types";
 import { distributeWords } from "@/lib/timing";
 
@@ -150,6 +153,27 @@ export async function PATCH(req: Request, ctx: Ctx) {
     }
 
     await prisma.track.update({ where: { id }, data });
+
+    // Текст обновился — пословное выравнивание по вокалу нужно пересчитать
+    // (не ждём результата: клиент опрашивает /align сам)
+    if (data.lyrics) {
+        const updated = await prisma.track.findUnique({ where: { id } });
+        const lyrics = updated?.lyrics as { source?: string } | null;
+        if (
+            updated &&
+            updated.status === "ready" &&
+            lyrics &&
+            lyrics.source !== "word-lrc" &&
+            (await fileExists(path.join(trackDir(id), FILES.vocalsWav)))
+        ) {
+            void startWordAlignment(id).catch(() => {});
+        } else if (lyrics?.source === "word-lrc") {
+            // пословные метки в самом тексте — серверное выравнивание не нужно
+            void fs.rm(path.join(trackDir(id), FILES.alignment), { force: true }).catch(() => {});
+            void fs.rm(path.join(trackDir(id), FILES.alignStatus), { force: true }).catch(() => {});
+        }
+    }
+
     const dto = await loadDetail(id);
     return NextResponse.json(dto);
 }

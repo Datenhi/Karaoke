@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { LyricsHit, TrackDetail } from "@/lib/types";
+import type { AlignState, LyricsHit, TrackDetail } from "@/lib/types";
 import { parseLrc } from "@/lib/lrc";
 import { fmtDate, fmtDuration, fmtScore, scoreRank } from "@/lib/format";
 import { MicIcon, MusicIcon, PlayIcon, SearchIcon, SparkIcon, TrashIcon, UsersIcon } from "./icons";
@@ -82,6 +82,56 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
             a.load();
         }
     }, [part]);
+
+    // Пословное выравнивание текста по вокалу: статус + ручной запуск
+    const [align, setAlign] = useState<AlignState | null>(null);
+    useEffect(() => {
+        if (track.status !== "ready" || !track.hasLyrics || track.lyrics?.source === "word-lrc") {
+            setAlign(null);
+            return;
+        }
+        let alive = true;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const stop = () => {
+            if (timer) clearTimeout(timer);
+            timer = null;
+        };
+        const tick = async () => {
+            try {
+                const r = await fetch(`/api/tracks/${track.id}/align`, { cache: "no-store" });
+                if (!r.ok) {
+                    stop();
+                    return;
+                }
+                const d = (await r.json()) as AlignState;
+                if (!alive) return;
+                setAlign(d);
+                if (d.state === "running") timer = setTimeout(tick, 2500);
+                else stop();
+            } catch {
+                stop();
+            }
+        };
+        void tick();
+        return () => {
+            alive = false;
+            stop();
+        };
+    }, [track.id, track.status, track.hasLyrics, track.lyrics]);
+
+    const runAlign = useCallback(async () => {
+        try {
+            const r = await fetch(`/api/tracks/${track.id}/align`, { method: "POST" });
+            if (r.ok) {
+                setAlign(await r.json());
+            } else {
+                const d = (await r.json().catch(() => null)) as { error?: string } | null;
+                setLrcError(d?.error ?? "Не удалось запустить выравнивание");
+            }
+        } catch {
+            setLrcError("Не удалось запустить выравнивание");
+        }
+    }, [track.id]);
 
     const saveLyrics = useCallback(
         async (lyrics: unknown) => {
@@ -433,6 +483,38 @@ export default function TrackDetailClient({ initial }: { initial: TrackDetail })
                                         ? "найден автоматически (LRCLIB)"
                                         : "редактор синхронизации"}
                             </p>
+                            {/* Пословная синхронизация слов с вокалом */}
+                            {track.lyrics?.source !== "word-lrc" && (
+                                <div className="mb-3">
+                                    {align?.state === "ready" && align.alignment?.ok ? (
+                                        <p className="text-xs text-good">
+                                            Слова синхронизированы с вокалом: {align.alignment.matched} из{" "}
+                                            {align.alignment.total} привязаны к живому пению (
+                                            {Math.round((align.alignment.coverage ?? 0) * 100)}%)
+                                        </p>
+                                    ) : align?.state === "running" ? (
+                                        <p className="text-xs text-accent">
+                                            Идёт пословное выравнивание по вокалу…
+                                            {align.progress ? ` ${Math.round(align.progress * 100)}%` : ""}
+                                        </p>
+                                    ) : (
+                                        <div className="flex items-center gap-2.5 flex-wrap">
+                                            <button
+                                                className="btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                                                onClick={() => void runAlign()}
+                                            >
+                                                <SparkIcon width={14} height={14} className="text-accent" />
+                                                {align?.state === "failed"
+                                                    ? "Повторить выравнивание слов"
+                                                    : "Выровнять слова по вокалу"}
+                                            </button>
+                                            {align?.state === "failed" && align.message && (
+                                                <span className="text-xs text-[var(--muted)]">{align.message}</span>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
                             <div className="max-h-44 overflow-y-auto rounded-xl bg-inset border border-white/10 p-4 text-sm leading-relaxed space-y-1">
                                 {track.lyrics?.lines.slice(0, 40).map((l, i) => (
                                     <p key={i} className="text-[var(--muted)]">
