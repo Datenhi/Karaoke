@@ -54,6 +54,10 @@ const SERVER_JS = path.join(RESOURCES, "server", "server.js");
 const FFMPEG_DIR = path.join(RESOURCES, "bin");
 const MODEL_PATH = path.join(RESOURCES, "models", "UVR-MDX-NET-Inst_HQ_3.onnx");
 const DB_TEMPLATE = path.join(RESOURCES, "db", "karaoke.db");
+/** Локальная модель faster-whisper для пословного выравнивания текста
+ *  (кладёт desktop/prepare.js). Если её нет — pipeline при первом выравнивании
+ *  попробует скачать из интернета, офлайн это закончится ошибкой. */
+const WHISPER_DIR = path.join(RESOURCES, "models", "whisper-base");
 
 /** pipeline.exe (Windows) или pipeline (macOS/Linux) из ресурсов. */
 function pipelineCommand() {
@@ -142,6 +146,10 @@ async function startServer() {
         KARAOKE_STORAGE_ROOT: storageDir,
         KARAOKE_PIPELINE_CMD: pipelineCommand(),
         KARAOKE_MODEL_PATH: MODEL_PATH,
+        // локальная модель распознавания — без скачивания из интернета
+        ...(fs.existsSync(path.join(WHISPER_DIR, "model.bin"))
+            ? { KARAOKE_WHISPER_MODEL: WHISPER_DIR }
+            : {}),
         PATH: FFMPEG_DIR + path.delimiter + (process.env.PATH || ""),
     };
 

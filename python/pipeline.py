@@ -498,6 +498,12 @@ def _whisper_words(
     try:
         from faster_whisper import WhisperModel
     except ImportError:
+        if getattr(sys, "frozen", False):
+            raise RuntimeError(
+                "эта сборка pipeline не включает распознавание вокала "
+                "(faster-whisper) — пересоберите pipeline.py командой из "
+                "desktop/prepare.js (--collect-all faster-whisper ctranslate2)"
+            )
         raise RuntimeError(
             "не установлен пакет faster-whisper (pip install faster-whisper)"
         )
@@ -512,13 +518,23 @@ def _whisper_words(
         f"Загружаем модель распознавания вокала «{model_name}» "
         "(первый запуск может скачать её из интернета)",
     )
-    model = WhisperModel(
-        model_name,
-        device=device,
-        compute_type=compute,
-        download_root=download_root,
-        cpu_threads=min(8, os.cpu_count() or 4),
-    )
+    try:
+        model = WhisperModel(
+            model_name,
+            device=device,
+            compute_type=compute,
+            download_root=download_root,
+            cpu_threads=min(8, os.cpu_count() or 4),
+        )
+    except Exception as e:  # noqa: BLE001 — модель может не скачаться (нет сети)
+        raise RuntimeError(
+            f"не удалось загрузить модель распознавания «{model_name}» "
+            f"({e.__class__.__name__}: {e}). "
+            "При первом запуске модель скачивается из интернета "
+            "(huggingface.co). Для офлайн-работы положите её в "
+            "desktop-resources/models/whisper-base (см. desktop/prepare.js) "
+            "или укажите путь через KARAOKE_WHISPER_MODEL"
+        )
 
     lang = _language_hint(lines)
     # ВАЖНО: без initial_prompt — с ним whisper лучше угадывает слова,

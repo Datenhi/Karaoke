@@ -29,7 +29,7 @@ if (!fs.existsSync(path.join(STANDALONE, "server.js"))) {
     );
 }
 
-console.log("[prepare] 1/5  Копирую Next-сервер (.next/standalone) ...");
+console.log("[prepare] 1/6  Копирую Next-сервер (.next/standalone) ...");
 rm(path.join(RES, "server"));
 cp(STANDALONE, path.join(RES, "server"));
 
@@ -52,15 +52,14 @@ for (const pkg of ["@prisma", ".prisma"]) {
     if (fs.existsSync(from)) cp(from, path.join(RES, "server", "node_modules", pkg));
 }
 
-console.log("[prepare] 2/5  Копирую модель MDX-Net (64 МБ) ...");
-rm(path.join(RES, "models"));
+console.log("[prepare] 2/6  Копирую модель MDX-Net (64 МБ) ...");
 fs.mkdirSync(path.join(RES, "models"), { recursive: true });
 fs.copyFileSync(
     path.join(ROOT, "storage", "models", MODEL),
     path.join(RES, "models", MODEL)
 );
 
-console.log("[prepare] 3/5  Создаю пустую базу SQLite ...");
+console.log("[prepare] 3/6  Создаю пустую базу SQLite ...");
 rm(path.join(RES, "db"));
 fs.mkdirSync(path.join(RES, "db"), { recursive: true });
 const dbFile = path.join(RES, "db", "karaoke.db");
@@ -80,7 +79,7 @@ try {
     }
 }
 
-console.log("[prepare] 4/5  Проверяю pipeline ...");
+console.log("[prepare] 4/6  Проверяю pipeline ...");
 const pyiOut = path.join(ROOT, "python", "dist", "pipeline");
 const target = path.join(RES, "pipeline");
 const havePipeline =
@@ -97,12 +96,92 @@ if (fs.existsSync(pyiOut)) {
     console.warn("             Соберите на Windows:");
     console.warn("               pip install -r requirements.txt pyinstaller");
     console.warn(
-        "               cd python && pyinstaller --noconfirm --clean --onedir --collect-all onnxruntime --collect-all soundfile pipeline.py"
+        "               cd python && pyinstaller --noconfirm --clean --onedir --collect-all onnxruntime --collect-all soundfile --collect-all faster_whisper --collect-all ctranslate2 pipeline.py"
     );
     fail("без pipeline.exe продолжать нельзя (разделение треков работать не будет)");
 }
 
-console.log("[prepare] 5/5  Проверяю ffmpeg ...");
+// ----------------------------------------------------------------------------
+// 5. Модель распознавания вокала faster-whisper (пословное выравнивание).
+// В пайплайн она НЕ вшита — кладём отдельными файлами в models/whisper-base
+// и передаём путь через KARAOKE_WHISPER_MODEL (desktop/main.js), чтобы
+// выравнивание работало офлайн, без скачивания из интернета.
+// ----------------------------------------------------------------------------
+console.log("[prepare] 5/6  Проверяю модель распознавания вокала (whisper-base) ...");
+const WHISPER_FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"];
+const whisperRes = path.join(RES, "models", "whisper-base");
+
+function whisperReady(dir) {
+    return dir && fs.existsSync(path.join(dir, "model.bin")) &&
+        WHISPER_FILES.every((f) => fs.existsSync(path.join(dir, f)));
+}
+
+function bundleWhisperFromCache() {
+    // локальный кэш HuggingFace (после первого запуска с интернетом)
+    const home = process.env.USERPROFILE || process.env.HOME || "";
+    const hubDirs = [
+        path.join(home, ".cache", "huggingface", "hub"),
+        path.join(home, "AppData", "Local", "huggingface", "hub"),
+    ];
+    for (const hub of hubDirs) {
+        const snaps = path.join(hub, "models--Systran--faster-whisper-base", "snapshots");
+        if (!fs.existsSync(snaps)) continue;
+        for (const name of fs.readdirSync(snaps)) {
+            const snap = path.join(snaps, name);
+            if (!whisperReady(snap)) continue;
+            rm(whisperRes);
+            fs.mkdirSync(whisperRes, { recursive: true });
+            for (const f of fs.readdirSync(snap)) {
+                fs.copyFileSync(path.join(snap, f), path.join(whisperRes, f));
+            }
+            console.log("[prepare]      whisper-base скопирован из кэша HuggingFace");
+            return true;
+        }
+    }
+    return false;
+}
+
+function bundleWhisperByDownload() {
+    // Windows 10+ и macOS/Linux имеют curl — качаем файлы напрямую с HF
+    try {
+        execSync("curl --version", { stdio: "ignore" });
+    } catch {
+        return false;
+    }
+    const base = "https://huggingface.co/Systran/faster-whisper-base/resolve/main";
+    rm(whisperRes);
+    fs.mkdirSync(whisperRes, { recursive: true });
+    try {
+        for (const f of WHISPER_FILES) {
+            execSync(`curl -L --fail -o "${path.join(whisperRes, f)}" ${base}/${f}`, {
+                stdio: "ignore",
+            });
+        }
+        console.log("[prepare]      whisper-base скачан с huggingface.co");
+        return true;
+    } catch {
+        rm(whisperRes);
+        return false;
+    }
+}
+
+if (whisperReady(whisperRes)) {
+    console.log("[prepare]      whisper-base уже на месте");
+} else if (bundleWhisperFromCache()) {
+    // ок — из кэша
+} else if (bundleWhisperByDownload()) {
+    // ок — скачали
+} else {
+    console.warn(
+        "\x1b[33m[prepare] ВНИМАНИЕ:\x1b[0m модель whisper-base не найдена: пословное выравнивание текста"
+    );
+    console.warn("             потребует интернет при первом запуске (скачает ~145 МБ с huggingface.co).");
+    console.warn("             Чтобы собрать офлайн-версию, выполните один раз с интернетом:");
+    console.warn("               python -c \"from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8')\"");
+    console.warn("             и запустите node desktop/prepare.js снова (модель возьмётся из кэша).");
+}
+
+console.log("[prepare] 6/6  Проверяю ffmpeg ...");
 const ffmpegName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
 const ffmpegPath = path.join(RES, "bin", ffmpegName);
 if (!fs.existsSync(ffmpegPath)) {
