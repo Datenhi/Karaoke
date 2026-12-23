@@ -165,17 +165,103 @@ def mdx_demix(sess, mix: np.ndarray, progress_cb=None) -> np.ndarray:
     return out[:, :n]
 
 
+def mdx_demix_streamed(sess, mix: np.ndarray, tmp_dir, progress_cb=None) -> np.ndarray:
+    """Потоковое разделение для длинных треков: результат пишем в memmap
+    на диске, в памяти держим только текущий чанк. Математика та же,
+    что в mdx_demix (окна Ханна + нормировка делителем).
+
+    mdx_demix на 6-минутном треке съедает ~2 ГБ (result+divider+смеси
+    на весь трек в RAM) и падает по OOM — проверено на 4 ГБ машине.
+    Здесь пиковая память не зависит от длины трека (~250 МБ).
+    """
+    n = mix.shape[1]
+    pad = GEN_SIZE + TRIM - (n % GEN_SIZE)
+    total = n + pad + 2 * TRIM
+
+    fd_instr = tmp_dir / "instr.tmp"
+    fd_div = tmp_dir / "div.tmp"
+    result = np.memmap(fd_instr, dtype=np.float32, mode="w+", shape=(2, total))
+    divider = np.memmap(fd_div, dtype=np.float32, mode="w+", shape=(total,))
+    result[:] = 0.0
+    divider[:] = 0.0
+
+    step = int((1 - OVERLAP) * CHUNK)
+    positions = list(range(0, total, step))
+
+    def padded_slice(lo: int, hi: int) -> np.ndarray:
+        """mixture[lo:hi], где mixture = [zeros(TRIM) | mix | zeros(pad)] —
+        без материализации всего паддированного сигнала в памяти."""
+        out = np.zeros((2, hi - lo), np.float32)
+        s = max(lo, TRIM)
+        e = min(hi, TRIM + n)
+        if e > s:
+            out[:, s - lo:e - lo] = mix[:, s - TRIM:e - TRIM]
+        return out
+
+    for idx, i in enumerate(positions):
+        start, end = i, min(i + CHUNK, total)
+        cur = end - start
+        window = np.hanning(cur).astype(np.float32)
+
+        part = padded_slice(start, end)
+        if cur < CHUNK:
+            part = np.concatenate((part, np.zeros((2, CHUNK - cur), np.float32)), axis=1)
+
+        z = stft_like_torch(part)[:, :DIM_F, :]
+        x = np.zeros((4, DIM_F, z.shape[2]), np.float32)
+        x[0] = z[0].real
+        x[1] = z[0].imag
+        x[2] = z[1].real
+        x[3] = z[1].imag
+        x[:, :3, :] = 0.0
+
+        y = sess.run(None, {"input": x[None]})[0][0]
+
+        zr = np.zeros((2, N_FFT // 2 + 1, y.shape[2]), np.complex64)
+        zr[0, :DIM_F] = y[0] + 1j * y[1]
+        zr[1, :DIM_F] = y[2] + 1j * y[3]
+        out = istft_like_torch(zr, part.shape[1])[:, :cur]
+
+        result[:, start:end] += out * window
+        divider[start:end] += window
+
+        if progress_cb:
+            progress_cb(idx + 1, len(positions))
+
+    result.flush()
+    divider.flush()
+    out = (result / np.maximum(divider, 1e-8))[:, TRIM:TRIM + n].astype(np.float32)
+    del result, divider
+    fd_instr.unlink(missing_ok=True)
+    fd_div.unlink(missing_ok=True)
+    return out
+
+
 def separate_ai(track_dir: Path, mix: np.ndarray, on_progress=None) -> tuple[np.ndarray, np.ndarray, str | None]:
-    """Минус нейросетью. Возвращает (instrumental, vocals, warning)."""
+    """Минус нейросетью. Возвращает (instrumental, vocals, warning).
+
+    Треки длиннее ~4 минут делим потоковым вариантом (memmap на диске):
+    обычный mdx_demix держит результат и делитель всего трека в RAM
+    и на 6-минутном треке падает по OOM (проверено: MemoryError на 1.8 ГБ).
+    """
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
+    so = ort.SessionOptions()
+    # без арены: ORT держит освобождённые тензоры в своей куче (на 6-минутном
+    # треке арена распухла до 2.4 ГБ при реальном использовании в разы меньше —
+    # и пайплайн умирает по OOM). Без арены память возвращается ОС.
+    so.enable_cpu_mem_arena = False
+    sess = ort.InferenceSession(str(MODEL_PATH), sess_options=so, providers=["CPUExecutionProvider"])
 
     peak = float(np.abs(mix).max())
     scale = max(peak, 0.5)  # тихие треки подтягиваем, громкие — оставляем
     mix_n = (mix / scale).astype(np.float32)
 
-    instrumental = mdx_demix(sess, mix_n, on_progress) * scale
+    seconds = mix.shape[1] / SR
+    if seconds > 240:
+        instrumental = mdx_demix_streamed(sess, mix_n, track_dir, on_progress) * scale
+    else:
+        instrumental = mdx_demix(sess, mix_n, on_progress) * scale
     # вокал — вычитанием (secondary stem в терминологии audio-separator)
     vocals = (-instrumental * COMPENSATE) + mix
 
@@ -343,11 +429,20 @@ def encode_mp3(wav_path: Path, mp3_path: Path) -> None:
 #        align_status.json {stage, progress, message}
 # ----------------------------------------------------------------------------
 
-ALIGN_MIN_COVERAGE = 0.30   # ниже — считаем выравнивание неудачным
+ALIGN_MIN_COVERAGE = 0.30   # ниже — предупреждение о частичном распознавании
 ALIGN_SIM_MIN = 0.55         # порог похожести слова для «якоря»
 ALIGN_GAP_PENALTY = 0.35     # штраф NW за пропуск слова
 ALIGN_MAX_WORD_SEC = 2.5     # whispers иногда даёт абсурдные длительности
 ALIGN_SYLL_SEC = 0.45        # оценка «секунд на слог» для интерполяции
+# Насколько якорь может выйти за пределы окна своей строки LRC (с).
+# Метки строк LRC в целом верны (±1 с), а whisper любит «пропевать»
+# слова соседних строк с перекрытием — такие якоря отбрасываем.
+ALIGN_LINE_TOLERANCE = 3.0
+
+# Версия алгоритма выравнивания: пишется в alignment.json (pipelineVersion)
+# и в сообщения статуса — по ней легко проверить, что выполняется именно
+# этот, обновлённый pipeline, а не старая копия из другого места.
+PIPELINE_VERSION = "3-never-fail"
 
 _VOWELS_RE = re.compile(r"[аеёиоуыэюяaeiouyàéèüöä]", re.IGNORECASE)
 
@@ -381,6 +476,29 @@ def _syllables(word: str) -> int:
     return max(1, len(m))
 
 
+def _spread_tokens(tokens: list[str], t0: float, t1: float) -> list[dict]:
+    """Равномерно-слоговая раскладка слов строки в окно [t0, t1] —
+    фолбэк, когда звук недоступен (soundfile нет в сборке), но есть
+    метки строк LRC. Формат — как у основного пути (words-массив)."""
+    if not tokens:
+        return []
+    weights = [_syllables(t) for t in tokens]
+    total_w = sum(weights) or 1
+    span = max(0.4, t1 - t0)
+    out = []
+    acc = 0.0
+    for tok, w in zip(tokens, weights):
+        s = t0 + span * acc / total_w
+        acc += w
+        e = t0 + span * acc / total_w
+        out.append({
+            "text": tok,
+            "start": round(s, 3),
+            "end": round(max(s + 0.12, e), 3),
+        })
+    return out
+
+
 def _levenshtein(a: str, b: str) -> int:
     if a == b:
         return 0
@@ -403,9 +521,20 @@ def _similarity(a: str, b: str) -> float:
     return 1.0 - _levenshtein(a, b) / max(len(a), len(b))
 
 
-def _align_nw(a: list[str], b: list[str]) -> list[tuple[int, int]]:
+def _align_nw(
+        a: list[str], b: list[str],
+        a_win: list[tuple[float, float]] | None = None,
+        b_time: list[tuple[float, float]] | None = None,
+) -> list[tuple[int, int]]:
     """Needleman–Wunsch: пары индексов (текст, вокал) похожих слов.
-    Монотонность по обеим последовательностям гарантирует правильный порядок."""
+    Монотонность по обеим последовательностям гарантирует правильный порядок.
+
+    Если переданы окна строк LRC (a_win) и тайминги слов распознавания
+    (b_time), кандидат-пара дополнительно оценивается по близости к метке
+    строки: whisper на реальном пении регулярно «перепевает» слова соседних
+    строк со сдвигом в секунды, и без привязки к LRC такие пары уводят
+    целые строки далеко от их настоящего места.
+    """
     n, m = len(a), len(b)
     if n == 0 or m == 0:
         return []
@@ -422,6 +551,26 @@ def _align_nw(a: list[str], b: list[str]) -> list[tuple[int, int]]:
             sim_cache[key] = s
         return s
 
+    def line_bonus(i: int, j: int) -> float:
+        """Оценка «это слово поётся в окне своей строки LRC?».
+        Пары, попадающие в окно строки, получают бонус до +1.0; промах
+        дальше tolerance — нарастающий штраф (за окно — прочь)."""
+        if a_win is None or b_time is None:
+            return 0.0
+        if i >= len(a_win):
+            return 0.0
+        ls, le = a_win[i]
+        ws, we = b_time[j]
+        # центр слова относительно окна строки
+        mid = (ws + we) / 2.0
+        if ls <= mid <= le:
+            return 1.0
+        d = (ls - mid) if mid < ls else (mid - le)
+        if d <= ALIGN_LINE_TOLERANCE:
+            return 1.0 - 0.25 * (d / ALIGN_LINE_TOLERANCE)  # мягкий спад
+        # слово явно из другой фразы — активно не хотим такую пару
+        return -(d - ALIGN_LINE_TOLERANCE) * 0.5
+
     dp = [[0.0] * (m + 1) for _ in range(n + 1)]
     tb = [[0] * (m + 1) for _ in range(n + 1)]  # 1=diag, 2=up, 3=left
     for i in range(1, n + 1):
@@ -435,6 +584,7 @@ def _align_nw(a: list[str], b: list[str]) -> list[tuple[int, int]]:
         for j in range(1, m + 1):
             s = sim(ai, b[j - 1])
             pair = s - ALIGN_SIM_MIN + 0.05 if s >= ALIGN_SIM_MIN else NEG
+            pair += line_bonus(i - 1, j - 1)
             d = dp[i - 1][j - 1] + pair
             u = dp[i - 1][j] - ALIGN_GAP_PENALTY
             l = dp[i][j - 1] - ALIGN_GAP_PENALTY
@@ -458,6 +608,175 @@ def _align_nw(a: list[str], b: list[str]) -> list[tuple[int, int]]:
             j -= 1
     pairs.reverse()
     return pairs
+
+
+_VOCAL_ACT_CACHE: dict[str, tuple[np.ndarray, int, np.ndarray]] = {}
+
+
+def _vocal_activity(
+        vocals_path: Path, t0: float, t1: float, full: bool = False
+) -> list[tuple[float, float]]:
+    """Озвученные отрезки вокала в [t0, t1] по RMS (окно 50 мс).
+
+    Сегменты кэшируются на весь трек: интерполяция вызывает это для
+    каждой строки без якорей, а перечитывать wav (десятки МБ) на каждый
+    вызов — минуты лишней работы. full=True возвращает сегменты всего
+    трека (для раскладки строк без меток LRC)."""
+    key = str(vocals_path)
+    cached = _VOCAL_ACT_CACHE.get(key)
+    if cached is None:
+        try:
+            data, sr = sf.read(str(vocals_path), dtype="float32", always_2d=True)
+            mono = data.mean(axis=1)
+            win = max(128, int(sr * 0.05))
+            n = mono.size // win
+            if n < 2:
+                cached = (np.zeros(0), 0, np.zeros(0))
+            else:
+                rms = np.sqrt(np.mean(mono[: n * win].reshape(n, win) ** 2, axis=1))
+                # порог «есть голос»: тихое пение (интро без барабанов)
+                # имеет RMS в разы ниже медианы громкого — берём мягкий
+                # порог от нижних перцентилей, иначе первые строки
+                # остаются без «своего» пения (проверено на Night Witches:
+                # интро 0.5–8.5 с терялось при пороге по p75)
+                noise = float(np.percentile(rms, 20))
+                loud = float(np.percentile(rms, 85))
+                thr = max(0.006, noise * 0.6 + loud * 0.06)
+                cached = (rms, win, np.array([thr], np.float32))
+        except Exception:  # noqa: BLE001 — грубая эвристика, не критично
+            cached = (np.zeros(0), 0, np.zeros(0))
+        _VOCAL_ACT_CACHE[key] = cached
+    rms, win, meta = cached
+    if rms.size == 0:
+        return []
+    thr = float(meta[0])
+    hop = 0.05  # окно RMS фиксировано ~50 мс (win ≈ 0.05·sr)
+
+    lo = max(0, int(t0 / hop) - 1)
+    hi = min(rms.size, int(t1 / hop) + 1)
+    out: list[tuple[float, float]] = []
+    cur: list[float] | None = None
+    for k in range(lo, hi):
+        r = rms[k]
+        t_start = k * hop
+        if r > thr:
+            if cur and t_start - cur[1] <= 0.12:
+                cur[1] = t_start + hop
+            else:
+                if cur:
+                    out.append((cur[0], cur[1]))
+                cur = [t_start, t_start + hop]
+        elif cur:
+            out.append((cur[0], cur[1]))
+            cur = None
+    if cur:
+        out.append((cur[0], cur[1]))
+    return [s for s in out if s[1] - s[0] >= 0.12]
+
+
+def _vocal_phrases(vocals_path: Path) -> list[tuple[float, float]]:
+    """Фразы пения всего трека: RMS-активные отрезки, слитые с допуском
+    паузы 0.6 с. «Строка песни» поётся внутри такой фразы или подряд
+    нескольких; пустые паузы (проигрыши, соло) между фразами не заняты
+    словами — это и защищает от «равномерной растяжки по всей песне»."""
+    segs = _vocal_activity(vocals_path, 0.0, 1e9, full=True)
+    phrases: list[tuple[float, float]] = []
+    for s0, s1 in segs:
+        if phrases and s0 - phrases[-1][1] <= 0.6:
+            phrases[-1] = (phrases[-1][0], max(phrases[-1][1], s1))
+        else:
+            phrases.append((s0, s1))
+    return phrases
+
+
+def _assign_lines_to_phrases(
+        flat: list[dict], anchors: dict[int, dict],
+        phrases: list[tuple[float, float]], duration: float,
+) -> dict[int, tuple[float, float]]:
+    """Каждой строке текста — временное окно внутри реального пения.
+
+    Режим «вокал ведёт» (текст без меток LRC). Песня поётся по порядку:
+      • общий «певческий бюджет» = суммарная длительность фраз пения;
+      • строки делят этот бюджет ПРОПОРЦИОНАЛЬНО слоговому весу —
+        длинная строка получает больше времени, короткая меньше,
+        проигрыши не съедают ничьё время (это и есть защита от
+        «равномерной растяжки по всей песне»);
+      • затем окна распределяются по фразам последовательно, с курсором,
+        который двигается только вперёд;
+      • якорь whisper может уточнить положение окна внутри своей фразы
+        (прижать к реально спетому слову), но не может нарушить порядок
+        (мусорное распознавание в проигрыше уводило строку 0 на 11 с —
+        проверено).
+    Возвращает {li: (lo, hi)} — окно для раскладки слов строки.
+    """
+    by_line: dict[int, list[int]] = {}
+    for i, f in enumerate(flat):
+        by_line.setdefault(f["li"], []).append(i)
+    li_list = sorted(by_line)
+
+    if not phrases:
+        n = max(1, len(li_list))
+        step = (duration or 60.0) / n
+        return {li: (li * step, (li + 1) * step) for li in li_list}
+
+    # слоговые веса строк
+    weights = {
+        li: max(1.0, sum(_syllables(flat[i]["text"]) for i in by_line[li]))
+        for li in li_list
+    }
+    total_w = sum(weights.values())
+
+    # бюджет пения; паузы между фразами (проигрыши) в бюджет не входят
+    sung = sum(p1 - p0 for p0, p1 in phrases)
+    if sung <= 0:
+        n = max(1, len(li_list))
+        step = (duration or 60.0) / n
+        return {li: (li * step, (li + 1) * step) for li in li_list}
+
+    out: dict[int, tuple[float, float]] = {}
+    cursor = 0.0
+    ph_idx = 0
+    for li in li_list:
+        # сколько пения причитается этой строке
+        share = sung * weights[li] / total_w
+        share = max(0.4, min(share, 12.0))
+
+        # набираем share по фразам начиная с курсора
+        lo = None
+        remaining = share
+        while ph_idx < len(phrases) and remaining > 0.0:
+            p0, p1 = phrases[ph_idx]
+            start = max(p0, cursor) if lo is None else cursor
+            if lo is None:
+                lo = start
+            avail = p1 - start
+            if avail <= 0:
+                ph_idx += 1
+                continue
+            take = min(avail, remaining)
+            cursor = start + take
+            remaining -= take
+            if take < avail:
+                break  # во фразе осталось место для следующих строк
+            ph_idx += 1
+        if lo is None:
+            # фразы кончились (не должно случаться: бюджет = сумме фраз)
+            lo = min(cursor, max(0.0, (duration or 60.0) - share))
+        hi = max(lo + 0.4, lo + share)
+
+        # якорь внутри окна — прижимаем к реально спетому слову
+        aa = [anchors[i] for i in by_line[li] if i in anchors]
+        if aa:
+            mid = (min(x["start"] for x in aa) + max(x["end"] for x in aa)) / 2.0
+            if lo - 0.5 <= mid <= hi + 0.5:
+                nlo = max(lo, min(mid - share * 0.35, hi - share * 0.5))
+                nlo = min(nlo, max(lo, mid - share * 0.5))
+                out[li] = (nlo, nlo + share)
+                cursor = max(cursor, nlo + share)
+                continue
+        out[li] = (lo, hi)
+        cursor = max(cursor, hi)
+    return out
 
 
 def _language_hint(lines: list[dict]) -> str | None:
@@ -594,18 +913,26 @@ def _whisper_words(
 
 
 def _interpolate_words(
-        flat: list[dict], anchors: dict[int, dict], asr_words: list[dict], duration: float
+        flat: list[dict], anchors: dict[int, dict], asr_words: list[dict], duration: float,
+        line_starts: dict[int, float], line_ends: dict[int, float],
+        vocals_path: Path | None = None,
 ) -> list[list[float] | None]:
     """Тайминги всех слов: якоря из вокала + интерполяция пропусков.
 
-    Пропущенные слова не раскидываем равномерно по паузе (получается
-    «подсветка на рандоме»), а:
-      • прижимаем к соседней пропетой фразе (правое выравнивание к
-        следующему якорю — слова обычно начинают следующую фразу);
-      • хвост предыдущей строки продлеваем от её последнего якоря;
-      • свободные (не ставшие якорями) слова распознавания внутри
-        промежутка — это реальное пение, которое whisper расслышал
-        иначе: сверяем с ними ещё раз мини-выравниванием.
+    Строко-центричная схема: каждая строка LRC обрабатывается в своём
+    окне [start, end]. Метки строк — самый надёжный из имеющихся сигналов
+    (пословное распознавание whisper на реальном пении регулярно путает
+    слова соседних фраз, и «прижимание» пропущенных слов к соседним
+    якорям уводило целые строки на чужое пение — проверено, до 11 с).
+
+    Внутри строки:
+      • якорные слова фиксируются по вокалу;
+      • пропуски между якорями заполняются мини-выравниванием со
+        свободными asr-словами того же промежутка (реальное пение,
+        которое whisper расслышал иначе), остаток — по слогам;
+      • строка без якорей целиком раскладывается в своём окне.
+    Слова никогда не выходят за окно своей строки — song flow живёт
+    по меткам LRC, а не по удачам распознавания.
     """
     out: list[list[float] | None] = [None] * len(flat)
     anchor_ids = {id(a) for a in anchors.values()}
@@ -630,69 +957,169 @@ def _interpolate_words(
             out[i] = [t, t + d]
             t += d
 
-    idxs = sorted(anchors.keys())
-
-    # слова до первого якоря — прижимаем к первой пропетой фразе
-    head = list(range(0, idxs[0])) if idxs else []
-    if head:
-        t1 = max(0.0, anchors[idxs[0]]["start"] - 0.02)
-        spread(head, 0.0, t1, "right")
-
-    # слова после последнего якоря — от последней фразы вперёд
-    tail = list(range(idxs[-1] + 1, len(flat))) if idxs else []
-    if tail:
-        t0 = anchors[idxs[-1]]["end"] + 0.02
-        t1 = duration - 0.05 if duration > t0 + 0.1 else t0 + len(tail) * ALIGN_SYLL_SEC
-        spread(tail, t0, t1)
-
-    # промежутки между якорями
-    for k in range(len(idxs) - 1):
-        i0, i1 = idxs[k], idxs[k + 1]
-        gap = list(range(i0 + 1, i1))
-        if not gap:
-            continue
-        ta, tb = anchors[i0], anchors[i1]
-        t0 = ta["end"] + 0.02
-        t1 = max(t0 + 0.06 * len(gap), tb["start"] - 0.02)
-
-        # свободные asr-слова внутри промежутка — реальное пение
+    def fill_window(indices: list[int], t0: float, t1: float) -> None:
+        """Заполнить промежуток: мини-выравнивание со свободными asr-словами
+        (это реальное пение, которое whisper расслышал иначе), остаток —
+        раскладка по слогам. Всё строго внутри [t0, t1]."""
+        if not indices:
+            return
+        t0 = max(0.0, t0)
+        t1 = max(t0 + 0.06 * len(indices), min(t1, duration - 0.05) if duration > 0 else t1)
         free = [
             w for w in asr_words
             if id(w) not in anchor_ids
-               and w["start"] >= ta["end"] - 0.02
-               and w["end"] <= tb["start"] + 0.02
+               and w["start"] >= t0 - 0.05 and w["end"] <= t1 + 0.05
         ]
         if free:
-            mini = _align_nw([flat[i]["text"] for i in gap], [w["text"] for w in free])
-            mini_map = {gap[gi]: free[ai] for gi, ai in mini}
-            for fi, w in mini_map.items():
-                out[fi] = [w["start"], w["end"]]
-            # раскладываем оставшиеся слова между мини-якорями
-            left = t0
-            run: list[int] = []
-            for fi in gap:
-                if fi in mini_map:
-                    spread(run, left + 0.02, mini_map[fi]["start"] - 0.02)
-                    run = []
-                    left = mini_map[fi]["end"]
-                else:
-                    run.append(fi)
-            # последний рун — прижимаем к следующей фразе (не расползаемся по тишине)
-            if run:
-                spread(run, left + 0.02, t1, "right")
+            mini = _align_nw(
+                [flat[i]["text"] for i in indices],
+                [w["text"] for w in free],
+            )
+            for gi, ai in mini:
+                fi = indices[gi]
+                w = free[ai]
+                ws = max(t0, w["start"])
+                we = min(t1, w["end"])
+                if we > ws + 0.03:
+                    out[fi] = [ws, we]
+        rest = [i for i in indices if out[i] is None]
+        if rest:
+            spread(rest, t0, t1)
+
+    # слова по строкам (в порядке строк)
+    by_line: dict[int, list[int]] = {}
+    for i, f in enumerate(flat):
+        by_line.setdefault(f["li"], []).append(i)
+
+    # якоря вне своих строк (за tolerance) уже отброшены в align_track;
+    # «следующий якорь в целом» нужен только строкам без меток LRC
+    all_anchor_starts = sorted(a["start"] for a in anchors.values())
+
+    def next_anchor_after(t: float) -> float | None:
+        for s in all_anchor_starts:
+            if s > t + 0.02:
+                return s - 0.02
+        return None
+
+    placed_end = 0.0  # конец последнего размещённого слова (для строк без меток)
+
+    for li in sorted(by_line):
+        idxs_line = by_line[li]
+        ls = line_starts.get(li)
+        le = line_ends.get(li)
+
+        missing = [i for i in idxs_line if out[i] is None]
+        if not missing:
+            placed_end = max(placed_end, out[idxs_line[-1]][1])
+            continue
+
+        # границы окна строки
+        if ls is not None:
+            win_lo = ls
+            win_hi = le if le is not None else ls + 2.0
         else:
-            # в промежутке тишина: слова следующей строки прижимаем к
-            # следующему якорю, хвост предыдущей — продлеваем от якоря
-            line_b = flat[i1]["li"]
-            right_part = [i for i in gap if flat[i]["li"] >= line_b]
-            left_part = [i for i in gap if flat[i]["li"] < line_b]
-            if right_part and left_part:
-                spread(left_part, t0, t1, "left")
-                spread(right_part, t0, t1, "right")
-            elif right_part:
-                spread(right_part, t0, t1, "right")
+            # строка без метки (редкий случай): от последнего размещённого
+            # слова до следующего якоря где угодно в треке
+            win_lo = placed_end + 0.02
+            na = next_anchor_after(win_lo)
+            win_hi = na if na is not None else (duration - 0.05 if duration > 0 else win_lo + 2.0)
+
+        # фиксированные точки внутри строки: якорные слова
+        # раны пропущенных слов между якорями заполняем в суженных окнах
+        fixed = [i for i in idxs_line if out[i] is not None]
+        runs: list[list[int]] = []
+        cur: list[int] = []
+        for i in idxs_line:
+            if out[i] is None:
+                cur.append(i)
             else:
-                spread(left_part, t0, t1, "left")
+                if cur:
+                    runs.append(cur)
+                    cur = []
+        if cur:
+            runs.append(cur)
+
+        # окно строки может быть гигантским (инструментальный проигрыш,
+        # автор LRC размечает «пустые» строки на 20+ с) — слова обязаны
+        # сесть на реальное пение, а не расползаться по всему окну
+        natural_line = sum(_syllables(flat[i]["text"]) for i in idxs_line) * ALIGN_SYLL_SEC
+        if not fixed and win_hi - win_lo > max(natural_line * 2.0, 4.0) and vocals_path is not None:
+            acts = _vocal_activity(vocals_path, win_lo, min(win_hi, win_lo + 60.0))
+            if acts:
+                # берём пение, начиная с метки строки (первое «слово»
+                # поётся ближе к началу окна): раскладываем по слогам
+                # внутри первого достаточно длинного участка пения
+                need = max(natural_line, 0.5)
+                best = None
+                for a0, a1 in acts:
+                    if a1 - a0 >= need * 0.6:
+                        best = (a0, a1)
+                        break
+                if best is None:
+                    best = max(acts, key=lambda s: s[1] - s[0])
+                span = min(best[1], best[0] + need)
+                win_lo, win_hi = best[0] - 0.02, max(span + 0.05, best[0] + need * 0.6)
+
+        for run in runs:
+            first, last = run[0], run[-1]
+            pos_first = idxs_line.index(first)
+            pos_last = idxs_line.index(last)
+            # левая граница: конец предыдущего якоря строки или начало окна
+            if pos_first > 0 and out[idxs_line[pos_first - 1]] is not None:
+                lo = out[idxs_line[pos_first - 1]][1] + 0.02
+            else:
+                lo = win_lo
+            # правая граница: начало следующего якоря строки или конец окна
+            if pos_last < len(idxs_line) - 1 and out[idxs_line[pos_last + 1]] is not None:
+                hi = out[idxs_line[pos_last + 1]][0] - 0.02
+            else:
+                hi = win_hi
+
+            # ран не должен расползаться по инструментальному проигрышу:
+            # если доступный промежуток много длиннее естественной длины
+            # слов рана — прижимаем раскладку к реальному пению (RMS-актив)
+            natural_run = sum(_syllables(flat[i]["text"]) for i in run) * ALIGN_SYLL_SEC
+            span = hi - lo
+            if (
+                    vocals_path is not None
+                    and span > max(natural_run * 2.0, 3.0)
+            ):
+                acts = _vocal_activity(vocals_path, lo, min(hi, lo + 60.0))
+                if acts:
+                    need = max(natural_run, 0.4)
+                    best = None
+                    for a0, a1 in acts:
+                        if a1 - a0 >= need * 0.5:
+                            best = (a0, min(a1, a0 + need))
+                            break
+                    if best is None:
+                        a0, a1 = max(acts, key=lambda s: s[1] - s[0])
+                        best = (a0, min(a1, a0 + need))
+                    lo = best[0]
+                    hi = max(best[1], lo + need * 0.5)
+
+            fill_window(run, max(lo, win_lo), min(hi, win_hi))
+
+        # строка без единого якоря: единый рун от win_lo до win_hi
+        # (покрыт общим циклом ранов выше: fixed пуст, один рун на всю строку)
+
+        for i in idxs_line:
+            if out[i] is not None:
+                placed_end = max(placed_end, out[i][1])
+
+    # страховка: всё, что осталось незаполненным (не должно случаться) —
+    # между соседями в общем порядке
+    leftover = [i for i in range(len(flat)) if out[i] is None]
+    for i in leftover:
+        prev_end = out[i - 1][1] if i > 0 and out[i - 1] is not None else 0.0
+        nxt = None
+        for j in range(i + 1, len(flat)):
+            if out[j] is not None:
+                nxt = out[j][0]
+                break
+        t1 = nxt - 0.02 if nxt is not None else (duration - 0.05 if duration > 0 else prev_end + 2.0)
+        out[i] = [prev_end + 0.02, max(prev_end + 0.08, min(t1, prev_end + 0.5))]
+
     return out
 
 
@@ -718,15 +1145,6 @@ def align_track(track_dir: Path) -> int:
             write_alignment(track_dir, {"ok": False, "reason": "no-lyrics"})
             return 1
 
-        if sf is None:
-            raise RuntimeError("не установлен пакет soundfile")
-
-        duration = 0.0
-        try:
-            duration = float(sf.info(str(vocals_file)).duration)
-        except Exception:  # noqa: BLE001 — длительность не критична
-            duration = 0.0
-
         # плоский список слов текста (нормализованный + оригинал).
         # Токены без букв («—», «...») тоже считаем — они не становятся
         # якорями, но обязаны присутствовать, чтобы количество слов совпало
@@ -741,36 +1159,185 @@ def align_track(track_dir: Path) -> int:
             write_alignment(track_dir, {"ok": False, "reason": "no-lyrics"})
             return 1
 
-        write_align_status(track_dir, "running", 0.08, "Готовим выравнивание")
-        words, language = _whisper_words(vocals_file, lines, duration, track_dir)
+        if sf is None:
+            # soundfile недоступен (например, не вшит в PyInstaller-сборку) —
+            # это НЕ повод падать: если у строк есть LRC-метки, раскладываем
+            # слова по ним; без меток честно сообщаем, что нужен soundfile.
+            starts = [float(l.get("start", 0) or 0) for l in lines]
+            ends = [float(l.get("end", 0) or 0) for l in lines]
+            n_distinct = len(set(round(s, 2) for s in starts))
+            timed = sum(1 for s in starts if s > 0.05)
+            if n_distinct >= max(3, len(lines) // 3) and timed >= len(lines) * 0.5:
+                result_lines = []
+                for li, line in enumerate(lines):
+                    s0 = starts[li]
+                    e0 = ends[li] if ends[li] > s0 else s0 + 1.0
+                    tokens = str(line.get("text", "")).split()
+                    ws = _spread_tokens(tokens, s0, e0)
+                    result_lines.append({
+                        "index": li,
+                        "text": str(line.get("text", ""))[:300],
+                        "start": round(s0, 3),
+                        "end": round(e0, 3),
+                        "words": ws,
+                    })
+                write_alignment(track_dir, {
+                    "ok": True,
+                    "engine": "lrc-only",
+                    "pipelineVersion": PIPELINE_VERSION,
+                    "mode": "lrc",
+                    "language": None,
+                    "coverage": 0.0,
+                    "matched": 0,
+                    "total": len(flat),
+                    "durationSec": 0.0,
+                    "elapsedSec": round(time.time() - started, 1),
+                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "warning": "Пакет soundfile недоступен в этой сборке: "
+                               "слова разложены по меткам строк LRC",
+                    "lines": result_lines,
+                })
+                write_align_status(
+                    track_dir, "done", 1.0,
+                    f"[{PIPELINE_VERSION}] Готово по меткам LRC "
+                    f"({len(flat)} слов) — soundfile недоступен",
+                )
+                return 0
+            write_align_status(track_dir, "failed", 0, "В этой сборке нет пакета soundfile")
+            write_alignment(track_dir, {"ok": False, "reason": "no-soundfile"})
+            return 1
 
-        write_align_status(track_dir, "running", 0.85, "Привязываем слова текста к вокалу")
-        pairs = _align_nw([f["text"] for f in flat], [w["text"] for w in words])
+        duration = 0.0
+        try:
+            duration = float(sf.info(str(vocals_file)).duration)
+        except Exception:  # noqa: BLE001 — длительность не критична
+            duration = 0.0
+
+        write_align_status(track_dir, "running", 0.08, "Готовим выравнивание")
+        # НИКАКОЙ СБОЙ РАСПОЗНАВАНИЯ НЕ ДОЛЖЕН ПАДАТЬ ОШИБКОЙ: модель может
+        # не загрузиться (huggingface.co недоступен — при этом lrclib.net
+        # может работать), whisper может не быть установлен и т.д. Раньше
+        # исключение улетало в общий except → «Выравнивание не удалось» →
+        # клиент растягивал строки равномерно. Теперь — фолбэк на фразы
+        # пения (words=[] → режим phrases-only) с честным пояснением.
+        words: list[dict] = []
+        language: str | None = None
+        try:
+            words, language = _whisper_words(vocals_file, lines, duration, track_dir)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
+            write_align_status(
+                track_dir, "running", 0.1,
+                "Распознавание вокала недоступно "
+                f"({str(e)[:120]}) — раскладываем строки по фразам пения",
+            )
+
+        # --- валидация меток строк LRC -------------------------------------
+        # Меткам можно верить, только если они «настоящие»: строгий LRC из
+        # базы с реальными временами. Plain-текст из редактора приходит с
+        # start=0 у всех строк (или почти одинаковых) — тогда метки НЕ
+        # используются вовсе, строки раскладывает реальный вокал (фразы
+        # пения). Иначе окна [0..0] отбрасывали все якоря whisper и
+        # выравнивание падало «Вокал распознан плохо» — проверено.
+        starts_raw = [float(l.get("start", 0) or 0) for l in lines]
+        n_distinct = len(set(round(s, 2) for s in starts_raw))
+        timed = sum(1 for s in starts_raw if s > 0.05)
+        has_lrc = n_distinct >= max(3, len(lines) // 3) and (
+                timed >= len(lines) * 0.5 or (len(lines) > 2 and starts_raw[0] < 0.05 and timed >= 1)
+        )
+
+        # --- сопоставление слов текста с распознанным вокалом ---------------
+        # Двухстадийно: сначала строки грубо привязываются к реальному
+        # пению (фразы вокала + якоря первого прохода), затем слова
+        # сопоставляются NW внутри своих строк. Прямое глобальное NW
+        # «без окон» пробовали: whisper-мусор в проигрышах притягивал
+        # начало текста к случайным местам (строка 0 улетала на 11 с),
+        # а строки без якорей прыгали по фразам вне порядка.
+        flat_texts = [f["text"] for f in flat]
+        asr_times = [(w["start"], w["end"]) for w in words]
+
+        # проход 1: грубые якоря (без окон — просто найти, где что поётся)
+        pairs0 = _align_nw(flat_texts, [w["text"] for w in words])
+        rough_anchors: dict[int, dict] = {}
+        for fi, wi in pairs0:
+            natural = _syllables(flat[fi]["text"]) * ALIGN_SYLL_SEC + 0.25
+            anchor = words[wi]
+            dur = anchor["end"] - anchor["start"]
+            if dur > natural * 1.6:
+                a0 = anchor["start"]
+                a1 = min(anchor["end"], a0 + max(natural, 0.4))
+                anchor = {"text": anchor["text"], "start": a0, "end": max(a1, a0 + 0.1)}
+            rough_anchors[fi] = anchor
+
+        # проход 2: окна строк. С валидным LRC — из меток; иначе —
+        # последовательная раскладка строк по фразам пения (вокал ведёт)
+        if has_lrc:
+            line_win_by_line: list[tuple[float, float]] = []
+            for line in lines:
+                ls = float(line.get("start", 0) or 0)
+                le = float(line.get("end", ls + 2.0) or 0)
+                line_win_by_line.append((ls, max(le, ls + 0.4)))
+            interp_mode = "lrc"
+        else:
+            phrases = _vocal_phrases(vocals_file)
+            span = _assign_lines_to_phrases(flat, rough_anchors, phrases, duration)
+            line_win_by_line = [(span[li][0], span[li][1]) for li in range(len(lines))]
+            interp_mode = "vocals"
+        word_win: list[tuple[float, float]] = [
+            line_win_by_line[f["li"]] for f in flat
+        ]
+
+        # проход 3: NW внутри окон строк — финальные якоря
+        pairs = _align_nw(flat_texts, [w["text"] for w in words], word_win, asr_times)
         anchors: dict[int, dict] = {}
         for fi, wi in pairs:
-            anchors[fi] = words[wi]
+            anchor = words[wi]
+            # якорь обязан попадать в окно своей строки (± tolerance):
+            # whisper путает слова соседних строк, и без проверки строки
+            # уезжают на чужое место. Для окон «из фраз» tolerance меньше —
+            # фраза и так реальное пение, далеко от неё быть не может
+            ls, le = word_win[fi]
+            tol = ALIGN_LINE_TOLERANCE if interp_mode == "lrc" else 1.25
+            mid = (anchor["start"] + anchor["end"]) / 2.0
+            if mid < ls - tol or mid > le + tol:
+                continue
+            natural = _syllables(flat[fi]["text"]) * ALIGN_SYLL_SEC + 0.25
+            dur = anchor["end"] - anchor["start"]
+            if dur > natural * 1.6:
+                a0 = anchor["start"]
+                a1 = min(anchor["end"], a0 + max(natural, 0.4))
+                anchor = {"text": anchor["text"], "start": a0, "end": max(a1, a0 + 0.1)}
+            anchors[fi] = anchor
 
         total = len(flat)
         matched = len(anchors)
         coverage = matched / total if total else 0.0
 
-        if matched == 0 or coverage < ALIGN_MIN_COVERAGE:
-            write_align_status(
-                track_dir, "failed", 1.0,
-                f"Вокал распознан плохо ({matched}/{total} слов) — "
-                "используем разметку по контуру мелодии",
+        # НИЗКОЕ ПОКРЫТИЕ БОЛЬШЕ НЕ ОШИБКА: раньше ошибка «Вокал распознан
+        # плохо» откатывала клиент на равномерную растяжку строк по всей
+        # песне — то, на что жаловались («строки как будто равномерно
+        # растянуты»). Теперь всегда отдаём лучший результат, который
+        # смогли построить; качество отражаем в сообщении.
+        if words:
+            line_starts_map = {li: line_win_by_line[li][0] for li in range(len(lines))}
+            line_ends_map = {li: line_win_by_line[li][1] for li in range(len(lines))}
+            out = _interpolate_words(
+                flat, anchors, words, duration, line_starts_map, line_ends_map,
+                vocals_file,
             )
-            write_alignment(track_dir, {
-                "ok": False,
-                "reason": "low-coverage",
-                "coverage": round(coverage, 3),
-                "matched": matched,
-                "total": total,
-                "language": language,
-            })
-            return 1
-
-        out = _interpolate_words(flat, anchors, words, duration)
+        else:
+            # whisper недоступен (нет модели/сети) — раскладка по фразам
+            # пения: строки последовательно занимают реальные фразы вокала
+            interp_mode = "phrases-only"
+            phrases = _vocal_phrases(vocals_file)
+            span = _assign_lines_to_phrases(flat, {}, phrases, duration)
+            out = [None] * len(flat)
+            for i, f in enumerate(flat):
+                lo, hi = span.get(f["li"], (0.0, 2.0))
+                w_count = sum(1 for x in flat if x["li"] == f["li"])
+                pos = sum(1 for x in flat[:i] if x["li"] == f["li"])
+                dur = max(0.06, (hi - lo) / max(1, w_count))
+                out[i] = [lo + pos * dur, lo + (pos + 1) * dur]
 
         # страховка монотонности
         prev_end = -1.0
@@ -796,18 +1363,13 @@ def align_track(track_dir: Path) -> int:
         result_lines = []
         for li, line in enumerate(lines):
             ws = by_line.get(li, [])
-            lrc_start = float(line.get("start", 0) or 0)
-            next_start = None
-            if li + 1 < len(lines):
-                next_start = float(lines[li + 1].get("start", 0) or 0)
             if ws:
                 start = ws[0]["start"]
                 end = ws[-1]["end"] + 0.15
-                if next_start is not None:
-                    end = min(end, max(start + 0.4, next_start - 0.05))
             else:
-                # строка без слов (не должно случаться) — метка LRC
-                start, end = lrc_start, lrc_start + 1.0
+                # строка без слов (не должно случаться) — интерполированное окно
+                s0 = line_starts_map.get(li, 0.0)
+                start, end = s0, s0 + 1.0
             result_lines.append({
                 "index": li,
                 "text": str(line.get("text", ""))[:300],
@@ -816,10 +1378,26 @@ def align_track(track_dir: Path) -> int:
                 "words": ws,
             })
 
+        # предупреждение о качестве — НЕ ошибка: клиент продолжит работу
+        # с этим результатом вместо равномерной растяжки
+        if interp_mode == "phrases-only":
+            quality_note = "Распознавание недоступно: строки разложены по фразам вокала"
+        elif coverage < ALIGN_MIN_COVERAGE:
+            quality_note = (
+                f"Вокал распознан частично ({matched} из {total} слов), "
+                "строки дополнительно разложены по фразам вокала"
+            )
+        elif interp_mode == "vocals":
+            quality_note = "Метки строк не использованы: строки разложены по фразам вокала"
+        else:
+            quality_note = None
+
         write_alignment(track_dir, {
             "ok": True,
-            "engine": "whisper",
-            "model": os.environ.get("KARAOKE_WHISPER_MODEL", "base"),
+            "engine": "whisper" if words else "phrases",
+            "pipelineVersion": PIPELINE_VERSION,
+            "model": os.environ.get("KARAOKE_WHISPER_MODEL", "base") if words else None,
+            "mode": interp_mode,
             "language": language,
             "coverage": round(coverage, 3),
             "matched": matched,
@@ -827,12 +1405,13 @@ def align_track(track_dir: Path) -> int:
             "durationSec": round(duration, 3),
             "elapsedSec": round(time.time() - started, 1),
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "warning": quality_note,
             "lines": result_lines,
         })
-        write_align_status(
-            track_dir, "done", 1.0,
-            f"Готово: {matched} из {total} слов привязаны к вокалу",
-        )
+        msg = f"[{PIPELINE_VERSION}] Готово: {matched} из {total} слов привязаны к вокалу"
+        if quality_note:
+            msg += f". {quality_note}"
+        write_align_status(track_dir, "done", 1.0, msg)
         return 0
 
     except Exception as e:  # noqa: BLE001

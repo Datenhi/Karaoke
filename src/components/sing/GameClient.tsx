@@ -163,11 +163,17 @@ export default function GameClient({
     // Тайминги слов: 1) пословное выравнивание по вокалу (whisper);
     // 2) эвристика по контуру мелодии (pitch.json); 3) равномерная раскладка.
     // Файлы с ручными пословными метками (word-lrc) не трогаем.
+    // «Замораживаем» тайминги на время выступления: если выравнивание по вокалу
+    // придёт ПОСЛЕ нажатия «Начать», слова не должны прыгать под пользователем.
+    const frozenLinesRef = useRef<KaraokeLine[]>([]);
     const gameLines = useMemo(() => {
-        if (alignedLines) return alignedLines;
-        if (contour && alignWords !== false) return alignLinesToVocals(lines, contour);
-        return lines;
-    }, [alignedLines, lines, contour, alignWords]);
+        if (phase === "prep") {
+            if (alignedLines) return alignedLines;
+            if (contour && alignWords !== false) return alignLinesToVocals(lines, contour);
+            return lines;
+        }
+        return frozenLinesRef.current;
+    }, [alignedLines, lines, contour, alignWords, phase]);
 
     const firstStart = gameLines.length ? gameLines[0].start : firstStartRaw;
     const lastEnd = gameLines.length ? gameLines[gameLines.length - 1].end : durationSec;
@@ -248,12 +254,35 @@ export default function GameClient({
         }
     }, []);
 
+    /** Состояние подсветки каждого слова ТЕКУЩЕЙ строки на текущем кадре:
+     *  progress 0..1 (заливка), active (слово поётся), kind — итоговая оценка.
+     *  Хранится в ref и применяется единым источником правды в DOM на каждом
+     *  кадре — никакого накопления классов между строками. */
+    const wordFxRef = useRef<{
+        lineIdx: number;
+        words: { progress: number; active: boolean; kind: GradeKind | null }[];
+    }>({ lineIdx: -1, words: [] });
+
+    const applyWordFx = useCallback(() => {
+        const fx = wordFxRef.current;
+        for (let wi = 0; wi < fx.words.length; wi++) {
+            const el = wordElsRef.current.get(`${fx.lineIdx}:${wi}`);
+            if (!el) continue;
+            const fill = el.querySelector<HTMLElement>(".word-fill");
+            if (fill) fill.style.width = `${fx.words[wi].progress * 100}%`;
+            el.classList.toggle("active", fx.words[wi].active);
+            const kind = fx.words[wi].kind;
+            // перезаписываем все done-классы каждый кадр — состояние не протекает
+            el.classList.remove("done-perfect", "done-good", "done-ok", "done-bad", "done-missed", "done-free");
+            if (kind) el.classList.add(`done-${kind}`);
+        }
+    }, []);
+
     // ---------- оценка слова ----------
     const gradeWord = useCallback(
         (li: number, wi: number) => {
             const w = gameLines[li]?.words[wi];
             if (!w) return;
-            const key = `${li}:${wi}`;
             const c = contourRef.current;
             const refMidi = c && c.t.length > 0 ? medianMidiInRange(c, w.start, w.end) : null;
             const frames = userFramesRef.current.filter((f) => f.t >= w.start - 0.18 && f.t <= w.end + 0.25);
@@ -265,16 +294,14 @@ export default function GameClient({
             else comboRef.current = 0;
             setMaxCombo((m) => Math.max(m, comboRef.current));
 
-            // покраска слова
-            const el = wordElsRef.current.get(key);
-            if (el) {
-                const fill = el.querySelector<HTMLElement>(".word-fill");
-                if (fill) fill.style.display = "none";
-                el.classList.remove("active");
-                el.classList.add(`done-${ev.kind}`);
+            // итоговая оценка слова — в состояние кадра (применится в applyWordFx)
+            const fx = wordFxRef.current;
+            if (fx.lineIdx === li) {
+                fx.words[wi] = { ...(fx.words[wi] ?? { progress: 1, active: false }), kind: ev.kind };
+                applyWordFx();
             }
         },
-        [gameLines],
+        [gameLines, applyWordFx],
     );
 
     // ---------- главный цикл ----------
@@ -316,19 +343,27 @@ export default function GameClient({
             setCurLineIdx(li);
         }
 
-        // заливка слов текущей строки
+        // состояние подсветки слов текущей строки (единый источник правды)
         const cur = gameLines[li];
+        const fx = wordFxRef.current;
         if (cur) {
+            if (fx.lineIdx !== li) {
+                // новая строка — сбрасываем состояние: слова снова серые,
+                // заливка с нуля. Никаких «уже пройденных» слов до их времени.
+                fx.lineIdx = li;
+                fx.words = cur.words.map(() => ({ progress: 0, active: false, kind: null }));
+            }
+            if (fx.words.length !== cur.words.length) {
+                fx.words = cur.words.map((_, wi) => fx.words[wi] ?? { progress: 0, active: false, kind: null });
+            }
             for (let wi = 0; wi < cur.words.length; wi++) {
                 const w = cur.words[wi];
-                const el = wordElsRef.current.get(`${li}:${wi}`);
-                if (!el) continue;
-                const fill = el.querySelector<HTMLElement>(".word-fill");
-                if (!fill || fill.style.display === "none") continue;
+                const s = fx.words[wi];
                 const p = Math.max(0, Math.min(1, (t - w.start) / Math.max(0.05, w.end - w.start)));
-                fill.style.width = `${p * 100}%`;
-                el.classList.toggle("active", t >= w.start && t < w.end);
+                s.progress = s.kind ? 1 : p;
+                s.active = !s.kind && t >= w.start && t < w.end;
             }
+            applyWordFx();
         }
 
         // оценка слов, чьё время вышло
@@ -494,9 +529,13 @@ export default function GameClient({
             return;
         }
         finishHandledRef.current = false;
+        // фиксируем тайминги слов на всё выступление — позднее выравнивание
+        // по вокалу не должно сдвигать слова под уже поющимся текстом
+        frozenLinesRef.current = gameLines;
+        wordFxRef.current = { lineIdx: -1, words: [] };
         setPhase("singing");
         rafRef.current = requestAnimationFrame(() => loopRef.current());
-    }, [initMic, firstStart, volume, guideOn]);
+    }, [initMic, firstStart, volume, guideOn, gameLines]);
 
     // очистка при размонтировании
     useEffect(() => {
@@ -694,21 +733,19 @@ export default function GameClient({
                     {/* Текст — сцена под софитом */}
                     <div className="stage-glow mt-6 min-h-[210px] sm:min-h-[230px] flex flex-col justify-center items-center gap-4 text-center rounded-2xl">
                         {prevLine && <p className="text-base sm:text-lg text-[var(--muted)] opacity-50 leading-snug">{prevLine.text}</p>}
-                        <div className="karaoke-line text-3xl sm:text-5xl font-bold leading-tight w-full">
+                        <div key={curLineIdx} className="karaoke-line text-3xl sm:text-5xl font-bold leading-tight w-full">
                             {(curLine?.words ?? []).map((w, wi) => (
                                 <span
-                                    key={wi}
+                                    key={`${curLineIdx}:${wi}`}
                                     ref={(el) => {
                                         if (el) wordElsRef.current.set(`${curLineIdx}:${wi}`, el);
                                         else wordElsRef.current.delete(`${curLineIdx}:${wi}`);
                                     }}
                                     className="word"
                                 >
-                  {w.text}
-                                    <span className="word-fill" style={{ width: 0 }}>
-                    {w.text}
-                  </span>
-                </span>
+                                    {w.text}
+                                    <span className="word-fill">{w.text}</span>
+                                </span>
                             ))}
                             {!curLine && <span className="text-[var(--muted)]">музыка…</span>}
                         </div>

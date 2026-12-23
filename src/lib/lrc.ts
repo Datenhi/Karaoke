@@ -104,7 +104,11 @@ export function parseLrc(content: string): { lines: KaraokeLine[]; title?: strin
     }
 
     if (offsetMs !== 0) {
-        const off = offsetMs / 1000;
+        // По спецификации LRC [offset:+500] означает «сдвинуть текст РАНЬШЕ на
+        // 500 мс» (метки в файле на 500 мс позже реального пения), поэтому
+        // из меток ВЫЧИТАЕМ offset. Раньше знак был обратным — текст уезжал
+        // на секунду от вокала из-за одного тега.
+        const off = -offsetMs / 1000;
         for (const l of rawLines) {
             l.time = Math.max(0, l.time + off);
             if (l.wordTags) l.wordTags = l.wordTags.map((w) => ({ ...w, start: Math.max(0, w.start + off) }));
