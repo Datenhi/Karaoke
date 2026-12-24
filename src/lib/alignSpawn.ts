@@ -41,13 +41,28 @@ export async function readAlignState(id: string): Promise<AlignState> {
     return { state: "ready", alignment, message: status.message };
 }
 
-/** Если выравниватель умер молча — фиксируем провал, иначе клиент будет ждать вечно */
+/** Если выравниватель умер молча — фиксируем провал, иначе клиент будет
+ *  ждать вечно. Готовый статус (done/failed с осмысленным сообщением
+ *  pipeline) НЕ перезаписываем: поздний exit≠0 (например, PyInstaller
+ *  чистит ресурсы после записанного результата) не должен затирать
+ *  корректный результат «Выравнивание завершилось с ошибкой»-стиля. */
 function ensureAlignStatusOnFailure(trackId: string, error: string) {
     const statusPath = path.join(trackDir(trackId), FILES.alignStatus);
     setTimeout(() => {
-        fileExists(statusPath)
-            .then((exists) => {
-                if (exists) return;
+        Promise.all([
+            fileExists(statusPath),
+            fs.readFile(statusPath, "utf-8").catch(() => null),
+        ])
+            .then(([exists, content]) => {
+                if (exists) {
+                    try {
+                        const st = JSON.parse(content as string) as { stage?: string };
+                        // статус уже финальный — не трогаем
+                        if (st.stage === "done" || st.stage === "failed") return;
+                    } catch {
+                        // битый файл — перезапишем
+                    }
+                }
                 return fs.writeFile(
                     statusPath,
                     JSON.stringify({ stage: "failed", progress: 0, message: error }),
@@ -94,14 +109,28 @@ export async function startWordAlignment(trackId: string): Promise<"started" | "
     let child;
     if (alignCmd && !alignCmd.includes(" ")) {
         child = spawn(alignCmd, [trackId], { cwd: trackDir(trackId), detached: true, stdio: "ignore" });
-    } else if (pipelineCmd && !pipelineCmd.includes(" ")) {
+    } else if (pipelineCmd) {
+        // spawn(command, args) принимает путь с пробелами как ЕДИНЫЙ аргумент
+        // командного файла — цитирование делает сам модуль child_process.
+        // Прежняя проверка «пути без пробелов» выкидывала эту ветку в
+        // Windows-установке (C:\Program Files\...) и align улетал в fallback
+        // на «python3» — которого в Windows нет: Microsoft Store stub
+        // завершается с кодом 2 («Выравнивание завершилось с ошибкой (код 2)»).
+        // Полный пайплайн (pipelineSpawn.ts) этой проверки не имеет и работал.
         child = spawn(pipelineCmd, ["align", trackId], {
             cwd: trackDir(trackId),
             detached: true,
             stdio: "ignore",
         });
     } else {
-        child = spawn(/*turbopackIgnore: true*/ PYTHON, [pipelineScriptPath(), "align", trackId], {
+        // dev-режим без собранного pipeline.exe: в Windows «python3» обычно
+        // отсутствует (или это Store-stub с кодом 2) — пробуем python, потом py.
+        const py =
+            process.platform === "win32" &&
+            (!PYTHON || PYTHON === "python3")
+                ? "python"
+                : PYTHON;
+        child = spawn(/*turbopackIgnore: true*/ py, [pipelineScriptPath(), "align", trackId], {
             cwd: trackDir(trackId),
             detached: true,
             stdio: "ignore",
@@ -115,7 +144,20 @@ export async function startWordAlignment(trackId: string): Promise<"started" | "
     child.on("exit", (code) => {
         if (code === 0) return;
         console.error(`align exited with code ${code}`);
-        ensureAlignStatusOnFailure(trackId, "Выравнивание завершилось с ошибкой");
+        // код ошибки в сообщении: сразу видно, ЧТО именно упало.
+        // 1 — сбой внутри pipeline (подробности в логе); 2 — процессу
+        // переданы неверные аргументы ИЛИ «python» не установлен
+        // (Windows Store-stub так же завершается); 9009 — команда не найдена.
+        const hint =
+            code === 2
+                ? " — проверьте, что Python установлен (python --version), либо пересоберите pipeline.exe"
+                : code === 9009
+                    ? " — команда не найдена, проверьте установку"
+                    : "";
+        ensureAlignStatusOnFailure(
+            trackId,
+            `Выравнивание завершилось с ошибкой (код ${code})${hint}`,
+        );
     });
     child.unref();
     return "started";

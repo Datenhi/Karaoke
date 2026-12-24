@@ -725,9 +725,16 @@ export default function GameClient({
                         )}
                     </div>
 
-                    {/* Нотная дорожка */}
+                    {/* Нотная дорожка. wordMask: опорные ноты — только там, где
+                        поют слова текущей строки (анти-«фантомы» на проигрышах) */}
                     <div className="card mt-4 h-32 sm:h-36 p-2">
-                        <PitchRoll ref={rollRef} contour={contour} lineStart={curLine?.start ?? 0} lineEnd={curLine?.end ?? 4} />
+                        <PitchRoll
+                            ref={rollRef}
+                            contour={contour}
+                            lineStart={curLine?.start ?? 0}
+                            lineEnd={curLine?.end ?? 4}
+                            wordMask={curLine?.words?.length ? curLine.words : null}
+                        />
                     </div>
 
                     {/* Текст — сцена под софитом */}

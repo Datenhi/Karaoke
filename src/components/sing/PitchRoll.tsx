@@ -11,11 +11,22 @@ export interface PitchRollHandle {
 /**
  * Пиано-ролл мелодии текущей строки: опорные ноты вокала (янтарные блоки)
  * и след голоса пользователя (голубая линия). Показывает, КУДА и КАК петь.
+ *
+ * wordMask — интервалы слов текущей строки (пословное выравнивание).
+ * Опорные ноты рисуем ТОЛЬКО внутри этих интервалов (±0.2 с): иначе на
+ * треках с непрерывным бэк-вокалом/подпевкой в вокальной дорожке
+ * «фразы пения» затягивают окно строки на проигрыши — и на пиано-ролле
+ * появляются янтарные россыпи там, где никто не поёт словами.
  */
 const PitchRoll = forwardRef<
     PitchRollHandle,
-    { contour: PitchContour | null; lineStart: number; lineEnd: number }
->(function PitchRoll({ contour, lineStart, lineEnd }, ref) {
+    {
+        contour: PitchContour | null;
+        lineStart: number;
+        lineEnd: number;
+        wordMask?: { start: number; end: number }[] | null;
+    }
+>(function PitchRoll({ contour, lineStart, lineEnd, wordMask }, ref) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const segCacheRef = useRef<{ key: string; segs: ContourSegment[] }>({ key: "", segs: [] });
 
@@ -126,10 +137,21 @@ const PitchRoll = forwardRef<
             // опорные ноты (янтарь — мелодия, как и заливка текста).
             // Маленькие паузы между сегментами (<= 0.12 с) сшиваем, чтобы блоки
             // выглядели сплошными нотами, а не пунктиром.
+            // Анти-«фантомы»: с wordMask рисуем только ноты в пределах слов
+            // текущей строки (±0.2 с) — бэк-вокал вне слов не показываем.
+            const PAD = 0.2;
+            const inMask = (a: number, b: number) => {
+                if (!wordMask || wordMask.length === 0) return true;
+                for (const w of wordMask) {
+                    if (a <= w.end + PAD && b >= w.start - PAD) return true;
+                }
+                return false;
+            };
             const noteH = Math.max(4, (h - 16) / (hi - lo) - 2);
             ctx.fillStyle = "rgba(240,180,41,0.8)";
             for (let i = 0; i < segs.length; i++) {
                 const s = segs[i];
+                if (!inMask(s.start, s.end)) continue;
                 const next = segs[i + 1];
                 const x = (s.start - t0) * pxPerSec;
                 const xEnd =
@@ -182,7 +204,7 @@ const PitchRoll = forwardRef<
             ctx.lineTo(cx, h - 2);
             ctx.stroke();
         },
-        [contour, lineStart, lineEnd],
+        [contour, lineStart, lineEnd, wordMask],
     );
 
     useImperativeHandle(ref, () => ({ draw }), [draw]);

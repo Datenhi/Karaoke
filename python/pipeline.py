@@ -324,6 +324,47 @@ def analyse_pitch(vocals: np.ndarray) -> dict:
     midi = 69.0 + 12.0 * np.log2(np.maximum(f0v, 1e-6) / 440.0)
     midi = medfilt(midi, 5)  # снятие одиночных октавных выбросов
 
+    # --- борьба с «фантомными нотами» на проигрышах -----------------------
+    # MDX-сепарация пропускает в вокал остатки баса/бита; YIN тогда
+    # уверенно находит периодическую высоту у ударных/басовой линии, и
+    # на пиано-ролле возникают россыпи жёлтых нот там, где никто не поёт.
+    # Проверено на реальном треке: 30 % точек контура ниже E3 (midi 52),
+    # 96 % сегментов короче 0.15 с. Порог по RMS здесь не помогает —
+    # остатки бита громче тихого пения. Два фильтра:
+    # 1) точечная локальная медиана (окно ±0.12 с) должна лежать в
+    #    певческом регистре E3..C6 (midi 52..84): басовый хвост в
+    #    окружении баса умирает, вокал с вибрато остаётся;
+    # 2) островки короче 0.06 с (одиночные YIN-пики) выбрасываем.
+    # Смешанные серии «бас+голос» не страдают: фильтр по-точечный.
+    if idx.size:
+        t_pts = idx * hop_sec
+        W = max(1, int(round(0.12 / hop_sec)))
+        lo_i = np.searchsorted(t_pts, t_pts - 0.12)
+        hi_i = np.searchsorted(t_pts, t_pts + 0.12)
+        midi = np.asarray(midi)
+        local_med = np.array([
+            float(np.median(midi[max(0, a): b + 1])) if b > a else float(midi[k])
+            for k, (a, b) in enumerate(zip(lo_i, hi_i))
+        ])
+        keep = (local_med >= 52.0) & (local_med <= 84.0)
+        # выбрасываем островки < 0.06 с
+        ki = np.nonzero(keep)[0]
+        i = 0
+        while i < ki.size:
+            j = i
+            while j + 1 < ki.size and ki[j + 1] - ki[i] <= max(2, int(0.14 / hop_sec)):
+                j += 1
+            if (ki[j] - ki[i]) * hop_sec < 0.06:
+                keep[ki[i]: ki[j] + 1] = False
+            i = j + 1
+        if keep.any():
+            idx = idx[keep]
+            midi = midi[keep]
+        else:
+            # совсем ничего не осталось — лучше пустой контур, чем мусор:
+            # клиент покажет «опорная мелодия недоступна»
+            return {"t": [], "midi": [], "hop": round(hop_sec, 5)}
+
     # прореживание: не чаще ~80 точек/с достаточно (и JSON компактнее)
     thin = max(1, int(0.01 / hop_sec))
     take = slice(None, None, thin)
@@ -678,7 +719,12 @@ def _vocal_phrases(vocals_path: Path) -> list[tuple[float, float]]:
     """Фразы пения всего трека: RMS-активные отрезки, слитые с допуском
     паузы 0.6 с. «Строка песни» поётся внутри такой фразы или подряд
     нескольких; пустые паузы (проигрыши, соло) между фразами не заняты
-    словами — это и защищает от «равномерной растяжки по всей песне»."""
+    словами — это и защищает от «равномерной растяжки по всей песне».
+
+    Фразы длиннее 12 с режем по локальным провалам RMS (ниже 35 %
+    локальной медианы окном ±4 с): непрерывный бэк-вокал/подпевка,
+    оставшиеся в vocals.wav, иначе образуют «фразы» по 168 с —
+    и строки расползаются по проигрышам (проверено на реальном треке)."""
     segs = _vocal_activity(vocals_path, 0.0, 1e9, full=True)
     phrases: list[tuple[float, float]] = []
     for s0, s1 in segs:
@@ -686,7 +732,67 @@ def _vocal_phrases(vocals_path: Path) -> list[tuple[float, float]]:
             phrases[-1] = (phrases[-1][0], max(phrases[-1][1], s1))
         else:
             phrases.append((s0, s1))
-    return phrases
+    return _split_long_phrases(vocals_path, phrases)
+
+
+def _split_long_phrases(
+        vocals_path: Path, phrases: list[tuple[float, float]],
+        max_len: float = 12.0, min_pause: float = 0.4,
+) -> list[tuple[float, float]]:
+    """Режет фразы длиннее max_len в точках локальных провалов RMS.
+    Провал — окно 50 мс с RMS < 35 % медианы соседних ±4 с. Режем в
+    середине самого глубокого провала; если провалов нет — оставляем
+    как есть (тогда сработает слоговая «шапка» строки)."""
+    if not any(p1 - p0 > max_len for p0, p1 in phrases):
+        return phrases
+    try:
+        import soundfile as _sf
+        data, sr = _sf.read(str(vocals_path), dtype="float32", always_2d=True)
+        mono = data.mean(axis=1)
+    except Exception:  # noqa: BLE001 — без звука резать нечем
+        return phrases
+    win = max(128, int(sr * 0.05))
+    n = mono.size // win
+    if n < 10:
+        return phrases
+    rms = np.sqrt(np.mean(mono[: n * win].reshape(n, win) ** 2, axis=1))
+    hop = win / sr
+    k4 = max(1, int(4.0 / hop))
+
+    def cut_points(p0: float, p1: float) -> list[float]:
+        i0, i1 = int(p0 / hop), int(p1 / hop)
+        cuts: list[float] = []
+        i = i0
+        while i < i1:
+            # ищем следующий провал
+            j = i
+            while j < i1 and rms[j] >= 0.35 * float(np.median(rms[max(0, j - k4): j + k4 + 1])):
+                j += 1
+            if j >= i1:
+                break
+            # провал длится?
+            e = j
+            while e < i1 and rms[e] < 0.35 * float(np.median(rms[max(0, e - k4): e + k4 + 1])):
+                e += 1
+            if (e - j) * hop >= min_pause and j > i0:
+                cuts.append((j + e) / 2 * hop)
+            i = e if e > j else j + 1
+        return cuts
+
+    out: list[tuple[float, float]] = []
+    for p0, p1 in phrases:
+        if p1 - p0 <= max_len:
+            out.append((p0, p1))
+            continue
+        pts = cut_points(p0, p1)
+        prev = p0
+        for c in pts:
+            if c - prev >= 1.0:
+                out.append((prev, c))
+                prev = c
+        if p1 - prev >= 0.3:
+            out.append((prev, p1))
+    return out
 
 
 def _assign_lines_to_phrases(
@@ -739,7 +845,13 @@ def _assign_lines_to_phrases(
     for li in li_list:
         # сколько пения причитается этой строке
         share = sung * weights[li] / total_w
-        share = max(0.4, min(share, 12.0))
+        # слоговая «шапка»: реальная строка поётся ~0.25–0.45 с на слог;
+        # дольше — значит «пение» содержит непрерывный бэк-вокал/подпевку
+        # (проверено на треке, где MDX оставил в вокале 168-секундную
+        # «фразу» подпевки: строки расползались до 8.6 с, а их окна на
+        # пиано-ролле захватывали проигрыши — «фантомные ноты»).
+        natural = 1.2 + 0.33 * weights[li]
+        share = max(0.4, min(share, natural, 12.0))
 
         # набираем share по фразам начиная с курсора
         lo = None

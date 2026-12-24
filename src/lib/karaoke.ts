@@ -101,9 +101,10 @@ export function buildSegments(contour: PitchContour, t0: number, t1: number, max
     const i0 = Math.max(0, contourIndex(contour, t0 - 1));
     const i1 = Math.min(contour.t.length - 1, contourIndex(contour, t1 + 1));
 
-    // 0) Отбрасываем ноты вне диапазона певческого голоса (E2..C6):
-    //    YIN даёт суб-октавные выбросы на паузах и басовом аккомпанементе.
-    const LO_VOICE = 40;
+    // 0) Отбрасываем ноты вне диапазона певческого голоса (E3..C6):
+    //    YIN даёт суб-октавные выбросы на паузах и басовом аккомпанементе
+    //    (ниже E3 = midi 52 на реальном треке давал 30 % точек — «бит»).
+    const LO_VOICE = 52;
     const HI_VOICE = 84;
     const tV: number[] = [];
     const mV: number[] = [];
@@ -129,6 +130,7 @@ export function buildSegments(contour: PitchContour, t0: number, t1: number, max
 
     // 2) Склейка кадров в сегменты по сглаженным значениям
     let cur: ContourSegment | null = null;
+    const raw: ContourSegment[] = [];
     const hop = contour.hop;
     for (let i = 0; i < sm.length; i++) {
         const t = tV[i];
@@ -137,8 +139,18 @@ export function buildSegments(contour: PitchContour, t0: number, t1: number, max
             cur.end = t;
         } else {
             cur = { midi: m, start: t, end: t };
-            segs.push(cur);
+            raw.push(cur);
         }
+    }
+
+    // 3) Анти-«фантомные ноты»: одиночные YIN-пики (остатки бита/баса в
+    //    вокальной дорожке) живут 1–2 кадра. Нота короче 0.09 с — не нота:
+    //    такие сегменты не рисуем на пиано-ролле. Доля мусора на реальном
+    //    треке — 96 % всех сегментов; после фильтра россыпи исчезают,
+    //    настоящее пение (даже короткие ноты ≥ 0.1 с) остаётся.
+    const MIN_NOTE = 0.09;
+    for (const s of raw) {
+        if (s.end - s.start >= MIN_NOTE || tV.length <= 2) segs.push(s);
     }
     return segs.slice(0, maxSeg);
 }
